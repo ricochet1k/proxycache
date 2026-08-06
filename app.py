@@ -200,7 +200,21 @@ async def _acquire_slot_for_request(
                 slot_id, len(blocks), len(prev_blocks) if prev_blocks else 0,
                 key[:16] if key else None,
             )
-            if be_sm.should_skip_restore(slot_id, blocks, prev_blocks):
+            if key:
+                # We have a disk restore key. ALWAYS perform it — do not run the
+                # skip-restore heuristic against the slot's tracked KV state. That
+                # bookkeeping (_slot_kv_state) is only trustworthy while the SAME
+                # process kept the KV resident; after a cold restart / model swap the
+                # fresh process's slot is empty even though the tracked blocks look
+                # identical, and skipping the restore would silently lose the warm
+                # cache. A disk restore is cheap, correct across restarts, and is the
+                # entire point of persisting the cache — so it must not be skipped.
+                await be_sm.restore(slot_id, key, canonical_name, touch_ring=True)
+                restored = True
+            elif be_sm.should_skip_restore(slot_id, blocks, prev_blocks):
+                # No disk key (pending-slot hit or cache miss): the slot's in-memory
+                # KV is what we'd otherwise rely on, so skip-restore only makes sense
+                # here, where the KV is genuinely resident in this process.
                 log.info(
                     "Skipping restore for model '%s' on backend '%s' slot %d: slot cache already matches",
                     canonical_name, be_sm.backend_id, slot_id,
@@ -214,9 +228,6 @@ async def _acquire_slot_for_request(
                     "restore_key": key[:16] if key else None,
                 }
                 restored = False
-            elif key:
-                await be_sm.restore(slot_id, key, canonical_name, touch_ring=True)
-                restored = True
             else:
                 # No restore key — cache miss on this backend, no dynamic search needed
                 # (routing scan already determined there's nothing useful here)
@@ -895,14 +906,26 @@ async def chat(req: Request):
                         ratio = lcp / len(opt_blocks)
                         pending_ratios.append({"slot": slot_id, "lcp_blocks": lcp,
                                               "slot_blocks": len(kv_blocks), "ratio": round(ratio, 4)})
-                        if ratio >= LCP_TH and ratio >= best_ratio:
+                        # A pending-slot hit means "the slot's KV is already in memory,
+                        # so skip the disk restore". That is only reliable while the
+                        # SAME model process (and its KV state) is still resident. On a
+                        # cold restart the tracked slot KV is stale and the fresh process
+                        # has nothing, so skipping restore would silently lose the cache.
+                        # A disk restore, by contrast, works across process restarts and
+                        # is strictly more robust. Prefer the disk restore: only let a
+                        # pending slot override it when its ratio is STRICTLY higher than
+                        # the disk match (a perfect in-memory slot beats a partial disk
+                        # hit), never on a tie (both 1.0) where restoring from disk is the
+                        # safe, restart-proof choice.
+                        if ratio >= LCP_TH and ratio > best_ratio:
+                            prev_best = best_ratio
                             best_ratio = ratio
                             restore_key = None
                             restore_backend = be_id
                             canonical_name = opt.name
                             hit_type = CacheHitType.SKIP
-                            log.info("Pending slot cache hit: model '%s', backend '%s', slot %d, ratio %.3f",
-                                     canonical_name, restore_backend, slot_id, ratio)
+                            log.info("Pending slot cache hit: model '%s', backend '%s', slot %d, ratio %.3f (strictly > prev %.3f)",
+                                     canonical_name, restore_backend, slot_id, ratio, prev_best)
                     diag_entry["pending_slots"] = pending_ratios
                 else:
                     diag_entry["cache_file_ratio"] = None
