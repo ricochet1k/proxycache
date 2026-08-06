@@ -18,7 +18,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
-from config import BACKENDS, DEFAULT_N_CTX, CACHE_HIT_WAIT_EMA_ALPHA
+from config import BACKENDS, DEFAULT_N_CTX, CACHE_HIT_WAIT_EMA_ALPHA, BACKEND_MODE
 from llama_client import LlamaClient
 from cache_agent_client import CacheAgentClient
 from hashing import sanitize_backend_dir
@@ -61,6 +61,7 @@ class BackendManager:
         self._first_key: str | None = None
         self._refresh_state: dict[tuple[str, str], tuple[float, bool, int]] = {}
         self._discovered_models: dict[str, DiscoveredModel] = {}
+        self._warm_models: set[str] = set()
         self._backend_state: dict[str, bool] = {}
         self._backend_last_used: dict[str, float] = {}
         self._backend_latency_ema: dict[str, float] = {}
@@ -147,6 +148,17 @@ class BackendManager:
     def get_backend_latency_ema(self, backend_id: str) -> float:
         """Return the EMA latency for a backend."""
         return self._backend_latency_ema.get(backend_id, 0.0)
+
+    def mark_warm(self, canonical_name: str):
+        """Record that a model has been served (has a slot pool). Only warm models
+        are safe to slot-poll in llama-swap mode."""
+        self._warm_models.add(canonical_name)
+
+    def warm_models(self) -> set[str]:
+        """Set of canonical model names that have been served and thus have a slot
+        pool. Slot-polling anything outside this set is unsafe in llama-swap mode
+        (a cold /upstream/{model}/slots would force llama-swap to load it)."""
+        return set(self._warm_models)
 
     async def cache_delete(self, backend_id: str, key: str) -> bool:
         """Delete a cache file via agent or local filesystem."""
@@ -349,16 +361,20 @@ class BackendManager:
         return [info for info in self._discovered_models.values()
                 if model_name.lower() in info.name.lower()]
 
-    async def refresh_slot_counts(self) -> dict[str, dict[str, int]]:
-        """Query all backends for slot counts. Returns {backend_key: {model_name: n_slots}}.
+    async def refresh_slot_counts(self, models: Optional[set[str]] = None) -> dict[str, dict[str, int]]:
+        """Query backends for slot counts. Returns {backend_key: {model_name: n_slots}}.
         No longer registers models -- discover_models() handles that.
         Refreshes every call — no cooldown throttle.
+
+        models (optional): restrict slot polling to exactly these canonical names.
+        This is critical in llama-swap mode: polling a cold/unloaded model's slots
+        routes through /upstream/{model}/slots, which forces llama-swap to load that
+        model and evict the active one. Callers MUST pass only models that are, or
+        are being, served. When None, ALL discovered models are polled — callers in
+        llama-swap mode must not rely on that default and should pass an explicit set
+        (see SlotManager.refresh_slot_counts, which supplies the warm-only set).
         """
         backend_keys = self.keys()
-        log.info(
-            "Refreshing slot counts: %d known models, %d backends",
-            len(self._discovered_models), len(backend_keys),
-        )
 
         if not backend_keys:
             log.error(
@@ -366,10 +382,26 @@ class BackendManager:
             )
             raise RuntimeError("No backends configured")
 
+        # Restrict to the requested set, if given; otherwise the caller controls the
+        # scope (e.g. warm-only pools) by passing an explicit set.
+        discovered = dict(self._discovered_models)
+        if models is not None:
+            discovered = {m: info for m, info in discovered.items() if m in models}
+            log.info(
+                "Refreshing slot counts for %d/%d models, %d backends (filtered: %s)",
+                len(discovered), len(self._discovered_models), len(backend_keys),
+                sorted(models),
+            )
+        else:
+            log.info(
+                "Refreshing slot counts: %d known models, %d backends",
+                len(self._discovered_models), len(backend_keys),
+            )
+
         slot_counts: dict[str, dict[str, int]] = {}
         refreshed_any = False
 
-        for canonical_name, info in self._discovered_models.items():
+        for canonical_name, info in discovered.items():
             log.info("Model '%s' has backends: %s", canonical_name, info.backends)
             for backend_key in info.backends:
                 if backend_key not in self._backends:
@@ -414,7 +446,9 @@ class BackendManager:
                     self._refresh_state[refresh_key] = (now, False, 0)
                     refreshed_any = True
 
-        if not refreshed_any:
+        if not discovered:
+            log.info("Refresh slot counts had no models to poll (empty filter)")
+        elif not refreshed_any:
             log.warning(
                 "No backends refreshed: all failed or missing client",
             )
@@ -535,10 +569,21 @@ class BackendManager:
             if changed:
                 disc_t0 = time.time()
                 try:
+                    # In llama-swap mode the liveness loop only re-fetches the model
+                    # inventory (GET /v1/models, harmless); it must NEVER slot-poll
+                    # here. Slots are only reachable via /upstream/{model}/slots, and
+                    # hitting that for a model llama-swap currently has unloaded would
+                    # force it to (re)load and evict the active model. Slot polling is
+                    # therefore done exclusively on the request path, gated to the
+                    # single serving model.
                     results = await asyncio.wait_for(
                         asyncio.gather(
                             self.discover_models(),
-                            self.refresh_slot_counts(),
+                            *(
+                                [self.refresh_slot_counts()]
+                                if BACKEND_MODE != "llama-swap"
+                                else []
+                            ),
                             return_exceptions=True,
                         ),
                         timeout=10.0,
@@ -548,7 +593,7 @@ class BackendManager:
                     if isinstance(results[0], Exception):
                         disc_error = type(results[0]).__name__
                         log.error("discover_models failed: %s", results[0])
-                    if isinstance(results[1], Exception):
+                    if len(results) > 1 and isinstance(results[1], Exception):
                         slots_error = type(results[1]).__name__
                         log.error("refresh_slot_counts failed: %s", results[1])
                 except asyncio.TimeoutError:

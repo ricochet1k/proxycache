@@ -143,8 +143,11 @@ async def _acquire_slot_for_request(
     Orchestrates: slot refresh → cache backend (with poll) → retry loop with fallbacks.
     Returns (global_slot, restored, skip_restore_diag, old_kv).
     """
-    # Refresh slot counts
-    await sm.refresh_slot_counts()
+    # Refresh slot counts for the serving model only. In llama-swap mode, polling
+    # a cold model's slots routes through /upstream/{model}/slots and forces llama-swap
+    # to load that model (evicting the active one), so we must never fan out across
+    # every discovered model.
+    await sm.refresh_slot_counts({canonical_name})
 
     # Diagnostics dict populated by nested functions, included in metrics
     skip_restore_diag: Dict[str, Any] = {}
@@ -789,8 +792,11 @@ async def chat(req: Request):
         first_opt = options[0]
         first_client = backend_manager.get_client(first_opt.backends[0])
         try:
-            templated = await first_client.apply_chat_template(messages)
-            first_token_ids = await first_client.tokenize(templated, add_special=True)
+            # In llama-swap mode these must be pinned to the model so they route via
+            # /upstream/{model}/apply-template|tokenize (llama-swap 404s them at root).
+            templated = await first_client.apply_chat_template(messages, first_opt.name)
+            first_token_ids = await first_client.tokenize(
+                templated, add_special=True, model_name=first_opt.name)
         except httpx.HTTPStatusError as exc:
             detail = exc.response.text or str(exc)
             log.warning("Backend %s returned %d for model '%s': %s",
@@ -841,8 +847,9 @@ async def chat(req: Request):
             for be_id in opt.backends:
                 opt_client = backend_manager.get_client(be_id)
                 try:
-                    opt_templated = await opt_client.apply_chat_template(messages)
-                    opt_token_ids = await opt_client.tokenize(opt_templated, add_special=True)
+                    opt_templated = await opt_client.apply_chat_template(messages, opt.name)
+                    opt_token_ids = await opt_client.tokenize(
+                        opt_templated, add_special=True, model_name=opt.name)
                 except (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError):
                     log.warning("Backend %s error, skipping for model '%s' from client %s",
                                 be_id, opt.name, client_ip)

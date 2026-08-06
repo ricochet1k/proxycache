@@ -501,10 +501,27 @@ class SlotManager:
                       for bid, sz, cnt in per_backend),
         )
 
-    async def refresh_slot_counts(self):
-        """Query backends for slot counts and update all per-backend pools."""
+    async def refresh_slot_counts(self, models: Optional[set[str]] = None):
+        """Query backends for slot counts and update all per-backend pools.
+
+        models (optional): restrict slot polling to exactly these canonical names.
+        When None, defaults to models that already have a slot pool (warm models only)
+        so a cold model is never touched through /upstream/... (which would force
+        llama-swap to load and evict the active model).
+        """
+        if models is None:
+            # Warm-only: only poll models that already have a slot pool, so a cold
+            # model is never touched through /upstream/... (which would force
+            # llama-swap to load it and evict the active model).
+            models = {
+                m
+                for be_sm in self._backends.values()
+                for m in be_sm._slot_pools
+            }
+        # Pass models explicitly (even an empty set): an empty set must mean "refresh
+        # nothing", NOT "refresh everything" which is what None means downstream.
         try:
-            slot_counts = await backend_manager.refresh_slot_counts()
+            slot_counts = await backend_manager.refresh_slot_counts(models)
         except Exception as e:
             log.warning("Failed to refresh slot counts: %s — proceeding with existing pool state", e)
             slot_counts = {}
@@ -513,3 +530,6 @@ class SlotManager:
             be_sm = self.get(backend_key)
             for canonical_name, n_slots in model_slots.items():
                 be_sm.ensure_pool(canonical_name, n_slots)
+                # Once a model has a slot pool it is "warm"; only warm models are
+                # safe to slot-poll again later in llama-swap mode.
+                backend_manager.mark_warm(canonical_name)

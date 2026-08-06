@@ -60,19 +60,32 @@ class LlamaClient:
         event loop (making the app unresponsive to Ctrl+C)."""
         self._create_client()
 
-    async def apply_chat_template(self, messages: list) -> str:
+    def _upstream_path(self, model_name: Optional[str], tail: str) -> str:
+        """Build a path for a llama-server endpoint.
+
+        In llama-swap mode llama-swap does not serve /apply-template, /tokenize, or
+        /slots at its root (they 404). They only exist on each model's own
+        llama-server, reachable by proxying through /upstream/{model}/<path>. The
+        model is pinned in the path, so this MUST only be called with a model that
+        is (or is about to be) loaded. In llama-cpp mode the path is used unmodified.
+        """
+        if BACKEND_MODE == "llama-swap" and model_name:
+            return f"/upstream/{quote(model_name, safe='')}/{tail.strip('/')}"
+        return f"/{tail.strip('/')}"
+
+    async def apply_chat_template(self, messages: list, model_name: str = None) -> str:
         self._maybe_recreate()
         resp = await self.client.post(
-            "/apply-template",
+            self._upstream_path(model_name, "/apply-template"),
             json={"messages": messages},
         )
         resp.raise_for_status()
         return resp.json().get("prompt", "")
 
-    async def tokenize(self, text: str, add_special: bool = False) -> list[int]:
+    async def tokenize(self, text: str, add_special: bool = False, model_name: str = None) -> list[int]:
         self._maybe_recreate()
         resp = await self.client.post(
-            "/tokenize",
+            self._upstream_path(model_name, "/tokenize"),
             json={"content": text, "add_special": add_special},
         )
         resp.raise_for_status()
@@ -301,6 +314,24 @@ class LlamaClient:
         If model_name is None, queries all loaded child processes.
         """
         self._maybe_recreate()
+        # llama-swap mode: llama-swap serves neither /slots at root nor /models;
+        # the slots endpoint only exists on each model's own llama-server, reachable
+        # via /upstream/{model}/slots. This MUST only ever be called with a model
+        # that is (or is about to be) loaded — routing an idle/cold model's name here
+        # would force llama-swap to load it and evict the active model.
+        if BACKEND_MODE == "llama-swap" and model_name:
+            try:
+                resp = await self.client.get(
+                    f"/upstream/{quote(model_name, safe='')}/slots"
+                )
+                resp.raise_for_status()
+                return resp.json()
+            except httpx.HTTPError as e:
+                log.warning(
+                    "Failed to get slots for model '%s' on %s: %s",
+                    model_name, self.base_url, e,
+                )
+                return None
         # Fast path: normal (non-router) mode
         try:
             resp = await self.client.get("/slots")
@@ -367,9 +398,21 @@ class LlamaClient:
     async def discover_models(self) -> list[tuple[str, int]]:
         """Discover models served by this backend. Returns [(name, n_ctx)]."""
         self._maybe_recreate()
-        # Router mode: GET /models
+
+        # llama-swap mode: models are served by llama-swap's OpenAI /v1/models. It
+        # lists every configured model regardless of load state (no per-model
+        # status), with per-model n_ctx only when the config sets metadata (nested
+        # under meta.llamaswap). Return ALL listed models so the backend can resolve
+        # a requested model by name. Inventorising them is harmless — we never touch
+        # a listed model's /upstream/... path merely because it appears here.
+        if BACKEND_MODE == "llama-swap":
+            return await self._discover_llama_swap_models()
+
+        # Legacy llama.cpp router mode: GET /models returns only *loaded* models
+        # with a status block. Fall back to /v1/models if unavailable.
         try:
             resp = await self.client.get("/models")
+            resp.raise_for_status()
             data = resp.json()
             if isinstance(data, dict) and "data" in data and isinstance(data["data"], list):
                 models = []
@@ -398,9 +441,11 @@ class LlamaClient:
         except httpx.HTTPError as e:
              log.warning("Router /models failed on %s: %s", self.base_url, e)
 
-        # Non-router mode: GET /v1/models
+        # Generic /v1/models fallback (llama.cpp OpenAI endpoint): only the first
+        # entry is needed in this mode.
         try:
             resp = await self.client.get("/v1/models")
+            resp.raise_for_status()
             data = resp.json()
             if isinstance(data, dict) and "data" in data and isinstance(data["data"], list):
                 for entry in data["data"]:
@@ -415,4 +460,44 @@ class LlamaClient:
               log.warning("Non-router /v1/models failed on %s: %s", self.base_url, e)
 
         log.warning("discover_models returned empty on %s (both router and non-router failed)", self.base_url)
+        return []
+
+    async def _discover_llama_swap_models(self) -> list[tuple[str, int]]:
+        """Discover models from llama-swap's OpenAI /v1/models.
+
+        Returns ALL listed models (n_ctx from meta.llamaswap.n_ctx when set). In
+        llama-swap mode this endpoint always lists every configured model regardless
+        of load state, so it cannot be used to infer what is currently loaded — callers
+        must not slot-poll a discovered model unless it is the one being served.
+        """
+        try:
+            resp = await self.client.get("/v1/models")
+            resp.raise_for_status()
+            data = resp.json()
+        except httpx.HTTPError as e:
+            log.warning("llama-swap /v1/models discovery failed on %s: %s", self.base_url, e)
+            return []
+
+        models = []
+        rows = data.get("data") if isinstance(data, dict) else None
+        if isinstance(rows, list):
+            for entry in rows:
+                name = entry.get("id", "")
+                if not name:
+                    continue
+                meta = entry.get("meta")
+                if not isinstance(meta, dict):
+                    meta = {}
+                # llama-swap nests metadata under meta.llamaswap.<key>
+                nested = meta.get("llamaswap") or {}
+                n_ctx = nested.get("n_ctx") or meta.get("n_ctx")
+                try:
+                    n_ctx = int(n_ctx) if n_ctx else DEFAULT_N_CTX
+                except (TypeError, ValueError):
+                    n_ctx = DEFAULT_N_CTX
+                models.append((name, n_ctx))
+        if models:
+            return models
+        log.warning("llama-swap /v1/models returned no models on %s", self.base_url)
+        return []
         return []
