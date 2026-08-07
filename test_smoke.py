@@ -3078,3 +3078,59 @@ if __name__ == "__main__":
 
 # ── Model discovery tests ──────────────────────────────────────────────
 
+
+
+def test_streaming_coalesced_done_forwards_final_chunk():
+    """Regression: a chunk containing BOTH the finish_reason event and [DONE]
+    must be forwarded to the client (llama-swap coalesces them into one network
+    read). Previously the whole chunk was dropped -> clients saw
+    'Stream ended without finish_reason'."""
+    from app import StreamReader
+
+    finish_event = ('data: {"choices":[{"finish_reason":"stop","index":0,"delta":{}}],'
+                    '"created":123,"id":"chatcmpl-x","object":"chat.completion.chunk"}\n\n').encode()
+    done = b"data: [DONE]\n\n"
+    final_chunk = finish_event + done
+
+    async def _run():
+        class _AsyncIter:
+            def __init__(self, items):
+                self._items = list(items)
+            def __aiter__(self):
+                return self
+            async def __anext__(self):
+                if not self._items:
+                    raise StopAsyncIteration
+                return self._items.pop(0)
+
+        mock_resp = AsyncMock()
+        mock_resp.status_code = 200
+        mock_resp.headers = {}
+        mock_resp.aiter_raw = MagicMock(return_value=_AsyncIter([final_chunk]))
+        mock_resp.aclose = AsyncMock()
+
+        mock_req = AsyncMock()
+        mock_req.is_disconnected = AsyncMock(return_value=False)
+
+        from slot_manager import SlotManager
+        from backend_manager import backend_manager
+        backend_manager._backends.clear()
+        backend_manager._first_key = "10.0.0.1:8000"
+        sm = SlotManager()
+        sm.get("10.0.0.1:8000").ensure_pool("ModelA", 1)
+
+        reader = StreamReader(mock_resp, mock_req, "ModelA", "10.0.0.1:8000", 0,
+                               "test_key", "prefix", ["blk1"], sm)
+        reader._cancelled = True  # skip save_after cleanup
+        # drive _read_loop directly (it sets _disconnect_event itself on [DONE])
+        await reader._read_loop()
+        received = []
+        while not reader.queue.empty():
+            received.append(reader.queue.get_nowait())
+        # the chunk containing finish_reason must have been forwarded
+        assert any(b"finish_reason" in c for c in received), \
+            f"finish_reason chunk was dropped; received={received}"
+        assert reader._stream_complete is True
+
+    asyncio.run(_run())
+    print("PASS: test_streaming_coalesced_done_forwards_final_chunk")

@@ -495,6 +495,19 @@ class StreamReader:
                                 "SSE [DONE] received for model '%s' on backend '%s' slot %d (key %s)",
                                 self.model_name, self.backend_id, self.slot_id, self.key_short,
                             )
+                            # Forward the final chunk too. The backend (esp. llama-swap) often
+                            # coalesces the last finish_reason event and the [DONE] sentinel into
+                            # ONE network chunk; dropping it would swallow finish_reason and make
+                            # streaming clients (pi/pi-ai, OpenAI SDK) report
+                            # "Stream ended without finish_reason". [DONE] itself is harmless to
+                            # forward — clients treat it as the standard end marker.
+                            try:
+                                self.queue.put_nowait(chunk)
+                                chunks_received += 1
+                            except asyncio.QueueFull:
+                                log.warning("Stream queue full for model '%s' on backend '%s' slot %d (key %s)",
+                                            self.model_name, self.backend_id, self.slot_id, self.key_short)
+                                self._cancelled = True
                             self._stream_complete = True
                             self._disconnect_event.set()
                             for t in pending:

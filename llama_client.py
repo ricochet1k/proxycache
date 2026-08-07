@@ -210,8 +210,50 @@ class LlamaClient:
             n_written = 0
         return True, n_written
 
+    async def wait_until_ready(self, model_name: str, timeout: float = None) -> bool:
+        """Block until the model's llama-server is fully loaded and serving.
+
+        In llama-swap mode a cold model reports `503 Loading model` on its
+        /health while it is still being started. Restoring a KV cache into a
+        slot of a still-loading process is wasted — the in-progress load wipes
+        the slot. Callers that are about to restore a disk cache MUST wait here
+        first so the restore lands on a ready, stable process.
+
+        Returns True when the model reported ready (and the health endpoint poll
+        is supported), False on timeout / unreachable so the caller can decide
+        whether to proceed anyway. Non-llama-swap mode returns True immediately
+        (the direct backend is assumed ready once a slot exists).
+        """
+        if BACKEND_MODE != "llama-swap" or not model_name:
+            return True
+        deadline = asyncio.get_event_loop().time() + (timeout or SLOT_TIMEOUT)
+        # Mirror the health poll used by the liveness checker.
+        while True:
+            try:
+                resp = await self.client.get(
+                    f"/upstream/{quote(model_name, safe='')}/health",
+                    timeout=5.0,
+                )
+                if resp.status_code == 200:
+                    return True
+            except (httpx.ConnectError, httpx.ReadError,
+                    httpx.RemoteProtocolError, httpx.TimeoutException):
+                pass
+            if asyncio.get_event_loop().time() >= deadline:
+                log.warning(
+                    "Timed out waiting for model '%s' to be ready after %ds",
+                    model_name, timeout or SLOT_TIMEOUT,
+                )
+                return False
+            await asyncio.sleep(1.0)
+
     async def restore_slot(self, slot_id: int, basename: str, model_name: str = None) -> bool:
         self._maybe_recreate()
+        # On a cold model, wait for it to finish loading before restoring, so the
+        # restored KV cache is not wiped by the in-progress load. This is the piece
+        # that makes warm restarts actually hold after a swap / eviction.
+        if model_name:
+            await self.wait_until_ready(model_name)
         if BACKEND_MODE == "llama-swap" and model_name:
             path = f"/upstream/{quote(model_name, safe='')}/slots/{slot_id}"
         else:
