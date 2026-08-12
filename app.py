@@ -136,7 +136,6 @@ async def _acquire_slot_for_request(
     hit_type: Optional[CacheHitType],
     restore_key: Optional[str],
     backend_blocks: Dict[str, List[str]],
-    prompt_tokens: int,
 ) -> Tuple[Tuple[str, str, int], Optional[bool], Dict, Optional[List[str]]]:
     """Acquire a slot, trying cache backend first then fallbacks.
 
@@ -179,8 +178,7 @@ async def _acquire_slot_for_request(
         if skip_entry:
             if len(skip_entry) >= 6:
                 save_key, save_blocks, save_n_tokens, _, skip_ratio, skip_recompute = skip_entry
-                n_ctx_flush = backend_manager.get_backend_n_ctx(canonical_name, be_sm.backend_id)
-                if not should_skip_save_heuristic(save_n_tokens, n_ctx_flush) and should_save_cache(skip_ratio, skip_recompute):
+                if should_save_cache(skip_ratio, skip_recompute):
                     await be_sm.save_after(canonical_name, slot_id, save_key, save_blocks, save_n_tokens)
                     log.info(
                         "Saved skipped cache for model '%s' on backend '%s' slot %d before restore",
@@ -248,7 +246,7 @@ async def _acquire_slot_for_request(
 
     async def _try_cache_backend() -> Optional[Tuple[Tuple[str, str, int], Optional[bool], Optional[List[str]]]]:
         """Try to acquire a slot on the cache backend and restore."""
-        if not restore_backend or prompt_tokens >= backend_manager.get_backend_n_ctx(canonical_name, restore_backend):
+        if not restore_backend:
             return None
         be_sm = sm.get(restore_backend)
         slot_id = be_sm.try_acquire(canonical_name)
@@ -270,7 +268,7 @@ async def _acquire_slot_for_request(
         return (canonical_name, restore_backend, slot_id), restored, skip_restore_diag, old_kv
 
     # Phase 0: try cache backend; if busy, poll up to EMA timeout
-    if restore_backend and hit_type and prompt_tokens < backend_manager.get_backend_n_ctx(canonical_name, restore_backend):
+    if restore_backend and hit_type:
         result = await _try_cache_backend()
         if result:
             return result[0], result[1], skip_restore_diag, result[3]
@@ -300,7 +298,7 @@ async def _acquire_slot_for_request(
     RETRY_COUNT = 11
     for attempt in range(RETRY_COUNT):
         # Phase 1: cache backend
-        if restore_backend and hit_type and prompt_tokens < backend_manager.get_backend_n_ctx(canonical_name, restore_backend):
+        if restore_backend and hit_type:
             result = await _try_cache_backend()
             if result:
                 return result[0], result[1], skip_restore_diag, result[3]
@@ -308,9 +306,6 @@ async def _acquire_slot_for_request(
         # Phase 2: fallback backends
         for be_id, model_name in candidate_backends:
             if not model_name:
-                continue
-            be_min_ctx = backend_manager.get_backend_n_ctx(model_name, be_id)
-            if prompt_tokens >= be_min_ctx:
                 continue
             be_sm = sm.get(be_id)
             slot_id = be_sm.try_acquire(model_name)
@@ -581,7 +576,7 @@ class StreamReader:
                     kv_meta.increment_recompute_penalty(self.restore_key, self.restore_backend)
 
         serving_be_ratio = self._backend_cache_ratios.get(self.backend_id, 0.0)
-        if should_skip_save_heuristic(self.n_tokens, backend_manager.get_backend_n_ctx(self.model_name, self.backend_id), self._request_json.get("messages") if self._request_json else None):
+        if should_skip_save_heuristic(self._request_json.get("messages") if self._request_json else None):
             log.info(
                 "Skipping cache save for model '%s' on backend '%s' slot %d (key %s): heuristic skip",
                 self.model_name, self.backend_id, self.slot_id, self.key_short,
@@ -843,18 +838,6 @@ async def chat(req: Request):
             })
             return JSONResponse({"error": "backend unreachable"}, status_code=503)
         prompt_tokens = len(first_token_ids)
-        min_ctx = min(opt.n_ctx for opt in options)
-        if prompt_tokens >= min_ctx:
-            metrics.record({
-                "request_id": request_id,
-                "model": client_model,
-                "latency_ms": (time.time() - t0) * 1000,
-                "status": "backend_error",
-            })
-            return JSONResponse(
-                {"error": f"prompt too long (tokens={prompt_tokens}, n_ctx={min_ctx})"},
-                status_code=400,
-            )
         canonical_name = first_opt.name
 
         restore_key = None
@@ -979,7 +962,7 @@ async def chat(req: Request):
         g, restored, skip_restore_diag, prev_kv = await asyncio.wait_for(
             _acquire_slot_for_request(
                 sm, candidate_backends, restore_backend, canonical_name,
-                hit_type, restore_key, backend_blocks, prompt_tokens,
+                hit_type, restore_key, backend_blocks,
             ),
             timeout=ACQUIRE_TIMEOUT,
         )
@@ -1166,7 +1149,7 @@ async def chat(req: Request):
             save_ok = False
             cache_size = 0
             serving_be_ratio = backend_cache_ratios.get(be_id, 0.0)
-            if should_skip_save_heuristic(prompt_tokens, backend_manager.get_backend_n_ctx(model_name, be_id), request_json.get("messages") if request_json else None):
+            if should_skip_save_heuristic(request_json.get("messages") if request_json else None):
                 be_sm.mark_save_skipped(slot_id,
                                         (key, blocks, prompt_tokens, hit_type, serving_be_ratio, recompute_happened))
             elif should_save_cache(serving_be_ratio, recompute_happened):

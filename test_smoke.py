@@ -1986,8 +1986,10 @@ def test_get_backend_n_ctx():
     print("PASS: test_get_backend_n_ctx")
 
 
-def test_prompt_too_long_rejected():
-    """Model n_ctx=4096, prompt=4000 tokens. Returns 400 error."""
+def test_prompt_too_long_rejected_by_backend():
+    """proxycache no longer blocks on its own (possibly stale) n_ctx. A prompt
+    that exceeds context is forwarded to the backend, whose authoritative 400
+    (e.g. llama-server's "prompt too long") is passed through verbatim."""
     import app as app_mod
     from fastapi.testclient import TestClient
     from backend_manager import backend_manager, DiscoveredModel
@@ -2001,8 +2003,20 @@ def test_prompt_too_long_rejected():
         total_slots=0, last_discovered=0.0,
     )
 
+    class Backend400:
+        """Fake streaming response: the backend rejects the prompt with 400."""
+        status_code = 400
+
+        async def aread(self):
+            return b'{"error": "Prompt too long (4097 tokens > 4096 context)"}'
+
+        async def aclose(self):
+            pass
+
     mock_client = AsyncMock()
     mock_client.tokenize = AsyncMock(return_value=[0] * 4097)
+    mock_client.apply_chat_template = AsyncMock(return_value="<s>" + "word " * 4096)
+    mock_client.chat_completions = AsyncMock(return_value=Backend400())
     backend_manager._backends["10.0.0.1:8000"] = type('obj', (object,), {'client': mock_client, 'agent_client': None, 'cache_dir': None})()
 
     # Set up app state (normally done in startup event)
@@ -2018,11 +2032,14 @@ def test_prompt_too_long_rejected():
     resp = client.post("/v1/chat/completions", json={
         "model": "model-a",
         "messages": messages,
+        "stream": True,
     })
 
-    assert resp.status_code == 400, f"Expected 400, got {resp.status_code}: {resp.text}"
-    assert "prompt too long" in resp.json()["error"].lower()
-    print("PASS: test_prompt_too_long_rejected")
+    # Backend's 400 must be forwarded verbatim — proxycache must NOT substitute
+    # its own (possibly stale) n_ctx-based rejection.
+    assert resp.status_code == 400, f"Expected backend 400 passthrough, got {resp.status_code}: {resp.text}"
+    assert "prompt too long" in resp.text.lower()
+    print("PASS: test_prompt_too_long_rejected_by_backend")
 
 
 # ── /v1/models endpoint tests ──────────────────────────────────────────
@@ -3020,7 +3037,7 @@ if __name__ == "__main__":
     test_get_model_n_ctx_exact()
     test_get_model_n_ctx_min_across_backends()
     test_get_backend_n_ctx()
-    test_prompt_too_long_rejected()
+    test_prompt_too_long_rejected_by_backend()
 
     # ── /v1/models endpoint tests ──────────────────────────────────────
 
