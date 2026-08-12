@@ -107,9 +107,16 @@ async def startup():
 
 @app.on_event("shutdown")
 async def shutdown():
+    """Lifespan shutdown, run after uvicorn's graceful drain of in-flight
+    requests (so in-flight streams have already finished and saved their KV
+    caches). Keep this fast and bounded: an unguarded httpx aclose() on a
+    half-open connection can hang shutdown forever."""
     await backend_manager.stop_liveness_checker()
     executor = getattr(app.state, "executor", None)
-    await backend_manager.close()
+    try:
+        await asyncio.wait_for(backend_manager.close(), timeout=10.0)
+    except asyncio.TimeoutError:
+        log.warning("Timed out closing backend HTTP clients after 10s — forcing exit")
     if executor:
         executor.shutdown(wait=False)
 
