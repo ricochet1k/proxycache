@@ -3,7 +3,7 @@
 # -*- coding: utf-8 -*-
 
 """
-HTTP client for llama.cpp: /v1/chat/completions (stream/non-stream), /slots save/restore.
+HTTP client for llama.cpp: /v1/chat/completions + /v1/responses (stream/non-stream), /slots save/restore.
 
 - stream: build_request+send(stream=True), raw bytes.
 - non-stream: strict JSON parsing + fallback if content-type is not JSON.
@@ -20,6 +20,16 @@ from urllib.parse import quote
 from config import REQUEST_TIMEOUT, BACKEND_MODE, SLOT_TIMEOUT, DEFAULT_N_CTX, CLIENT_RECREATE_INTERVAL
 
 log = logging.getLogger(__name__)
+
+
+class ResponsesTemplateUnsupported(Exception):
+    """Raised when a backend's /apply-template rejects an OpenAI Responses body.
+
+    Signals that the llama-server build predates the patch teaching
+    /apply-template to convert Responses bodies via
+    server_chat_convert_responses_to_chatcmpl. The caller should degrade to
+    pass-through (no KV disk cache) rather than fail the request.
+    """
 
 
 class LlamaClient:
@@ -73,15 +83,53 @@ class LlamaClient:
             return f"/upstream/{quote(model_name, safe='')}/{tail.strip('/')}"
         return f"/{tail.strip('/')}"
 
-    async def apply_chat_template(self, messages: list, model_name: str = None) -> str:
+    async def apply_chat_template(self, messages: list, model_name: str = None,
+                                  tools=None, tool_choice=None) -> str:
         self._maybe_recreate()
+        body: Dict = {"messages": messages}
+        # Tools render into the prompt (chat templates emit function
+        # definitions), so the apply-template call MUST mirror the real request
+        # or the token stream (and therefore cache keys) diverge whenever tools
+        # are present.
+        if tools:
+            body["tools"] = tools
+        if tool_choice is not None:
+            body["tool_choice"] = tool_choice
         resp = await self.client.post(
             self._upstream_path(model_name, "/apply-template"),
-            json={"messages": messages},
+            json=body,
         )
         resp.raise_for_status()
         return resp.json().get("prompt", "")
 
+    async def render_responses_prompt(self, body: dict, model_name: str = None) -> str:
+        """Render the exact prompt a Responses request will process.
+
+        Posts the RAW Responses body (input / instructions / tools ...) to
+        /apply-template. Patched llama-server builds convert Responses -> Chat
+        (server_chat_convert_responses_to_chatcmpl) before rendering, so the
+        returned prompt matches byte-for-byte what POST /v1/responses will
+        process — cache keys derived from it stay in lockstep with the backend.
+
+        Raises ResponsesTemplateUnsupported when the backend's /apply-template
+        rejects Responses bodies (pre-patch build: 400 "'messages' is required").
+        """
+        self._maybe_recreate()
+        try:
+            resp = await self.client.post(
+                self._upstream_path(model_name, "/apply-template"),
+                json=body,
+            )
+            resp.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            if exc.response is not None and exc.response.status_code == 400:
+                text = (exc.response.text or "")
+                if "'messages' is required" in text:
+                    raise ResponsesTemplateUnsupported(
+                        f"backend {self.base_url} /apply-template does not accept Responses bodies"
+                    ) from exc
+            raise
+        return resp.json().get("prompt", "")
     async def tokenize(self, text: str, add_special: bool = False, model_name: str = None) -> list[int]:
         self._maybe_recreate()
         resp = await self.client.post(
@@ -112,6 +160,72 @@ class LlamaClient:
         # query
         query = {"slot_id": slot_id, "id_slot": slot_id}
         return new_body, query
+
+    async def responses_completions(
+        self,
+        body: Dict,
+        slot_id: Optional[int] = None,
+        stream: bool = False,
+    ):
+        """Dispatch a request to the backend /v1/responses endpoint.
+
+        Same slot-pinning machinery as chat_completions (body + query). The
+        backend converts Responses -> Chat internally and runs the same KV
+        cache slot pipeline, so slot_id / n_keep / cache_prompt apply as usual.
+        """
+        self._maybe_recreate()
+        body2, query = self._with_slot_id(body, slot_id)
+
+        log.info("Responses completions: stream=%s, body_stream=%s, has_input=%s",
+                 stream, body2.get("stream", "MISSING"),
+                 "input" in body2)
+
+        if stream:
+            req = self.client.build_request(
+                "POST",
+                "/v1/responses",
+                json=body2,
+                params=query,
+            )
+            resp = await self.client.send(req, stream=True)
+            return resp
+
+        resp = await self.client.post(
+            "/v1/responses",
+            json=body2,
+            params=query,
+        )
+        resp.raise_for_status()
+
+        ctype = resp.headers.get("content-type", "")
+        if "application/json" not in ctype:
+            raw = resp.text or ""
+            log.error(
+                "Non-JSON response from provider: content_type=%s, body length=%d",
+                ctype,
+                len(raw),
+            )
+            return {
+                "object": "error",
+                "message": "provider returned non-JSON",
+                "raw": raw[:2048],
+            }
+
+        try:
+            return resp.json()
+        except Exception as e:
+            raw = resp.text or ""
+            log.error(
+                "Failed to parse JSON response: status=%d, body length=%d, error=%s",
+                resp.status_code,
+                len(raw),
+                e,
+            )
+            return {
+                "object": "error",
+                "message": "invalid json from provider",
+                "raw": raw[:2048],
+            }
 
     async def chat_completions(
         self,

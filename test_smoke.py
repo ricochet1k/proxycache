@@ -2949,6 +2949,113 @@ def test_dashboard_endpoint():
     print("PASS: test_dashboard_endpoint")
 
 
+
+# ── Responses API helpers (new) ──────────────────────────────────────
+
+def test_responses_pseudo_messages():
+    from app import _responses_pseudo_messages
+    # instructions + string input
+    roles = _responses_pseudo_messages({"instructions": "be terse", "input": "hi"})
+    assert roles == [{"role": "system"}, {"role": "user"}], roles
+    # item list with tool calls / outputs
+    roles = _responses_pseudo_messages({
+        "input": [
+            {"role": "user", "content": "q"},
+            {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "a"}]},
+            {"role": "user", "content": "q2"},
+        ]
+    })
+    assert roles == [{"role": "user"}, {"role": "assistant"}, {"role": "tool"}, {"role": "assistant"}, {"role": "user"}], roles
+    print("PASS: test_responses_pseudo_messages")
+
+
+def test_heuristic_messages_responses():
+    from app import _heuristic_messages
+    # single-turn responses (system + one user, no assistant) -> heuristic should skip
+    msgs = _heuristic_messages({"instructions": "x", "input": "hello"}, "responses")
+    assert msgs == [{"role": "system"}, {"role": "user"}]
+    # multi-turn -> not skipped
+    msgs = _heuristic_messages({"input": [{"role": "user", "content": "a"}, {"type": "message", "role": "assistant", "content": "b"}, {"role": "user", "content": "c"}]}, "responses")
+    assert msgs == [{"role": "user"}, {"role": "assistant"}, {"role": "user"}], msgs
+    # chat passthrough
+    assert _heuristic_messages({"messages": [{"role": "user", "content": "x"}]}, "chat") == [{"role": "user", "content": "x"}]
+    assert _heuristic_messages({"input": "x"}, "responses") == [{"role": "user"}]
+    print("PASS: test_heuristic_messages_responses")
+
+
+def test_extract_usage_dialect():
+    from app import _extract_usage
+    chat = {"usage": {"prompt_tokens": 10, "prompt_tokens_details": {"cached_tokens": 4}, "completion_tokens": 3}}
+    resp = {"usage": {"input_tokens": 10, "input_tokens_details": {"cached_tokens": 4}, "output_tokens": 3}}
+    assert _extract_usage(chat, "chat") == (10, 4)
+    assert _extract_usage(resp, "responses") == (10, 4)
+    assert _extract_usage({}, "responses") == (0, 0)
+    print("PASS: test_extract_usage_dialect")
+
+
+def test_extract_prompt_preview_responses():
+    from metrics import extract_prompt_preview
+    # string input + instructions
+    assert "limerick" in extract_prompt_preview({"instructions": "sys", "input": "write a limerick"})
+    # item list: most recent text-bearing item wins
+    preview = extract_prompt_preview({"input": [
+        {"role": "user", "content": "first question"},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "an answer"}]},
+        {"role": "user", "content": "second question"},
+    ]})
+    assert "second question" in preview, preview
+    # chat shape still works
+    assert "hi" in extract_prompt_preview({"messages": [{"role": "user", "content": "hi there"}]})
+    print("PASS: test_extract_prompt_preview_responses")
+
+
+def test_render_responses_prompt_unsupported_raises():
+    """Pre-patch backend (400 'messages is required') -> ResponsesTemplateUnsupported."""
+    import httpx
+    from llama_client import LlamaClient, ResponsesTemplateUnsupported
+    from unittest.mock import AsyncMock
+
+    client = LlamaClient("http://127.0.0.1:8080")
+    mock_resp = MagicMock()
+    mock_resp.status_code = 400
+    mock_resp.text = '{"error":{"message":"\'messages\' is required"}}'
+    mock_resp.raise_for_status = MagicMock(side_effect=httpx.HTTPStatusError("400", request=MagicMock(), response=mock_resp))
+    client.client.post = AsyncMock(return_value=mock_resp)
+
+    async def run():
+        try:
+            await client.render_responses_prompt({"input": "hi"})
+            return None
+        except ResponsesTemplateUnsupported as e:
+            return str(e)
+
+    msg = asyncio.run(run())
+    assert msg and "does not accept Responses bodies" in msg, msg
+    print("PASS: test_render_responses_prompt_unsupported_raises")
+
+
+def test_render_responses_prompt_supported():
+    """Patched backend returns rendered prompt."""
+    from llama_client import LlamaClient
+
+    client = LlamaClient("http://127.0.0.1:8080")
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.raise_for_status = MagicMock()
+    mock_resp.json.return_value = {"prompt": "<|im_start|>system\nbe terse<|im_end|>\n<|im_start|>user\nhi<|im_end|>"}
+    client.client.post = AsyncMock(return_value=mock_resp)
+
+    async def run():
+        return await client.render_responses_prompt({"input": "hi", "instructions": "be terse"})
+
+    prompt = asyncio.run(run())
+    assert prompt.startswith("<|im_start|>system"), prompt
+    print("PASS: test_render_responses_prompt_supported")
+
+
+
 if __name__ == "__main__":
     test_compile_all()
     # Hashing import test (must run first — imports hashing.py at module level)
@@ -3090,6 +3197,16 @@ if __name__ == "__main__":
     test_metrics_collector_two_phase_recording()
     test_dashboard_endpoint()
 
+    # Responses API helpers
+    test_responses_pseudo_messages()
+    test_heuristic_messages_responses()
+    test_extract_usage_dialect()
+    test_extract_prompt_preview_responses()
+    test_render_responses_prompt_unsupported_raises()
+    test_render_responses_prompt_supported()
+
+    print("\nAll smoke tests passed.")
+
     print("\nAll smoke tests passed.")
 
 
@@ -3151,3 +3268,4 @@ def test_streaming_coalesced_done_forwards_final_chunk():
 
     asyncio.run(_run())
     print("PASS: test_streaming_coalesced_done_forwards_final_chunk")
+

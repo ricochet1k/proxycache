@@ -104,6 +104,15 @@ CACHE_HIT_WAIT_EMA_ALPHA = float(os.getenv("CACHE_HIT_WAIT_EMA_ALPHA", "0.2"))
 CACHE_HIT_WAIT_EMA_INITIAL_TIMEOUT = float(os.getenv("CACHE_HIT_WAIT_EMA_INITIAL_TIMEOUT", "30"))
 CACHE_HIT_WAIT_EMA_MAX_TIMEOUT = float(os.getenv("CACHE_HIT_WAIT_EMA_MAX_TIMEOUT", "300"))
 
+# Size-based model rerouting: ROUTE_RULES maps a model to a larger-context
+# sibling that takes over once the prompt no longer fits. Kept as parsed JSON at
+# import time (the decision helper lives in routing.py) so a malformed value
+# disables rerouting with a log line instead of failing every request.
+from routing import parse_route_rules as _parse_route_rules
+
+ROUTE_RULES = _parse_route_rules(os.getenv("ROUTE_RULES", ""))
+ROUTE_RESERVE_TOKENS = int(os.getenv("ROUTE_RESERVE_TOKENS", "8192"))
+
 # Metrics retention (single ring buffer for requests + diagnostic events)
 METRICS_RETENTION = int(os.getenv("METRICS_RETENTION", "200"))
 

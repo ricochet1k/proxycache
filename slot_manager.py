@@ -27,8 +27,9 @@ import httpx
 from config import META_DIR, KV_CACHE_SKIP_THRESHOLD, \
     KV_CACHE_SKIP_MAX_BLOCK_DIFF_PCT, WORDS_PER_BLOCK, \
     CACHE_HIT_WAIT_EMA_ALPHA, CACHE_HIT_WAIT_EMA_INITIAL_TIMEOUT, \
-    CACHE_HIT_WAIT_EMA_MAX_TIMEOUT, CACHE_HIT_WAIT_EMA_MIN_TIMEOUT
+    CACHE_HIT_WAIT_EMA_MAX_TIMEOUT, CACHE_HIT_WAIT_EMA_MIN_TIMEOUT, ROUTE_RULES
 import hashing as hs
+import routing
 from backend_manager import backend_manager
 from kv_meta_manager import kv_meta
 
@@ -54,6 +55,11 @@ class BackendSlotManager:
         self._in_use: Dict[int, bool] = {}
         self._last_used: Dict[int, float] = {}
         self._slot_kv_state: Dict[int, List[str]] = {}  # slot_id -> blocks
+        # The KV state above describes ONE model process. llama-swap swaps the
+        # model behind a backend on demand, so after a swap the tracked blocks
+        # belong to a process that no longer exists. Without this, a pending-slot
+        # "hit" skips the disk restore and the request pays a full re-prefill.
+        self._kv_state_model: Optional[str] = None
         self._slot_save_skipped: Dict[int, tuple] = {}
         self._slot_acquired_at: Dict[int, float] = {}
         self._slot_duration_ema: float = 0.0
@@ -148,6 +154,16 @@ class BackendSlotManager:
             )
 
     # ── KV cache state ────────────────────────────────────────────────
+
+    def note_model(self, model_name: str) -> None:
+        """Invalidate tracked slot KV when the backend is now serving another model."""
+        if self._kv_state_model is not None and self._kv_state_model != model_name:
+            if self._slot_kv_state:
+                log.info("Invalidating pending slot KV state on backend '%s': model changed '%s' -> '%s'",
+                         self.backend_id, self._kv_state_model, model_name)
+            self._slot_kv_state.clear()
+            self._slot_save_skipped.clear()
+        self._kv_state_model = model_name
 
     def get_kv_states(self) -> Dict[int, List[str]]:
         """Return all slot_id -> blocks mappings (for routing scan)."""
@@ -295,7 +311,8 @@ class BackendSlotManager:
                 try:
                     kv_meta.write_meta(
                         key, n_tokens, blocks, WORDS_PER_BLOCK,
-                        model_name, self.backend_id, size,
+                        routing.cache_namespace(model_name, ROUTE_RULES),
+                        self.backend_id, size,
                     )
                 except Exception as e:
                     log.warning("Failed to write meta file for key %s: %s", key[:16], e)

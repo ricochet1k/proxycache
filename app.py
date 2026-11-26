@@ -39,13 +39,16 @@ from fastapi.responses import StreamingResponse, JSONResponse, HTMLResponse
 
 from config import (BACKENDS, WORDS_PER_BLOCK,
                     LCP_TH, MODEL_ID, PORT, DEFAULT_N_CTX,
+                    ROUTE_RULES, ROUTE_RESERVE_TOKENS,
                     should_save_cache, should_skip_save_heuristic,
                     CACHE_HIT_WAIT_EMA_MIN_TIMEOUT, CACHE_HIT_WAIT_EMA_MAX_TIMEOUT,
                     CACHE_HIT_WAIT_EMA_INITIAL_TIMEOUT, CACHE_HIT_WAIT_MAX_PENDING_REQS)
 
 import hashing as hs
+import routing
 from slot_manager import SlotManager, BackendSlotManager
 from metrics import metrics, extract_prompt_preview
+from llama_client import ResponsesTemplateUnsupported
 
 log = logging.getLogger(__name__)
 
@@ -354,7 +357,8 @@ class StreamReader:
                  restore_key: Optional[str] = None, restore_backend: Optional[str] = None,
                  t0: float = 0, request_json: Optional[Dict] = None,
                  request_id: Optional[str] = None, routing_reason: str = "cache_miss",
-                 backend_cache_ratios: Optional[Dict[str, float]] = None):
+                 backend_cache_ratios: Optional[Dict[str, float]] = None,
+                 dialect: str = "chat"):
         self.resp = resp
         self.req = req
         self.model_name = model_name
@@ -369,6 +373,7 @@ class StreamReader:
         self.restore_key = restore_key
         self.restore_backend = restore_backend
         self._backend_cache_ratios = backend_cache_ratios or {}
+        self._dialect = dialect
         self._t0 = t0
         self._request_json = request_json
         self._request_id = request_id
@@ -383,7 +388,8 @@ class StreamReader:
         self._sse_line_buffer: str = ""
         self._sse_prompt_tokens: int = 0
         self._sse_cached_tokens: int = 0
-        self.key_short = key[:16]
+        self._sse_error = False
+        self.key_short = key[:16] if key else None
 
     def _log_response_info(self):
         try:
@@ -487,6 +493,32 @@ class StreamReader:
                                                      "Parsed SSE usage: model '%s' slot %d, cached_tokens=%d, prompt_tokens=%d",
                                                      self.model_name, self.slot_id, ct, pt,
                                                  )
+                                        if self._dialect == "responses":
+                                            # OpenAI Responses streaming: usage rides the final
+                                            # response.completed event, and the stream closes
+                                            # WITHOUT a [DONE] sentinel (llama-server emits the
+                                            # empty output terminator for OAI_RESP).
+                                            etype = event.get("type")
+                                            if etype == "response.completed":
+                                                resp_event = event.get("response") or {}
+                                                rusage = resp_event.get("usage") or {}
+                                                rpt = rusage.get("input_tokens")
+                                                rdets = rusage.get("input_tokens_details") or {}
+                                                rct = rdets.get("cached_tokens", 0)
+                                                if rpt and not self._sse_prompt_tokens:
+                                                    self._sse_prompt_tokens = rpt
+                                                if rct and not self._sse_cached_tokens:
+                                                    self._sse_cached_tokens = rct
+                                                    log.info(
+                                                        "Parsed Responses SSE usage: model '%s' slot %d, cached_tokens=%d, input_tokens=%d",
+                                                        self.model_name, self.slot_id, rct, rpt,
+                                                    )
+                                                # Final event: forward the chunk, then finish
+                                                # (mirrors the [DONE] handling below).
+                                                sse_done = True
+                                                break
+                                            elif "error" in event:
+                                                self._sse_error = True
                                     except (json.JSONDecodeError, ValueError):
                                         continue
                         except Exception:
@@ -582,8 +614,15 @@ class StreamReader:
                 if self.restore_key:
                     kv_meta.increment_recompute_penalty(self.restore_key, self.restore_backend)
 
+        if not self.key or not self.blocks:
+            log.info(
+                "Skipping cache save for model '%s' on backend '%s' slot %d: no cache key (pass-through)",
+                self.model_name, self.backend_id, self.slot_id,
+            )
+            return False, 0
+
         serving_be_ratio = self._backend_cache_ratios.get(self.backend_id, 0.0)
-        if should_skip_save_heuristic(self._request_json.get("messages") if self._request_json else None):
+        if should_skip_save_heuristic(_heuristic_messages(self._request_json, self._dialect)):
             log.info(
                 "Skipping cache save for model '%s' on backend '%s' slot %d (key %s): heuristic skip",
                 self.model_name, self.backend_id, self.slot_id, self.key_short,
@@ -634,7 +673,7 @@ class StreamReader:
                       self.model_name, self.backend_id, self.slot_id, self.key_short, e)
         ok = False
         cache_size = 0
-        if self._stream_complete:
+        if self._stream_complete and not self._sse_error:
             log.info("Saving cache for model '%s' on backend '%s' slot %d (key %s)",
                       self.model_name, self.backend_id, self.slot_id, self.key_short)
             ok, cache_size = await self._save()
@@ -643,7 +682,11 @@ class StreamReader:
         else:
             log.info("Skipping cache save for model '%s' on backend '%s' slot %d (key %s): stream incomplete",
                       self.model_name, self.backend_id, self.slot_id, self.key_short)
-            if self._cancelled:
+            if self._sse_error:
+                log.info("Backend error event — invalidating KV cache for model '%s' on backend '%s' slot %d (key %s)",
+                         self.model_name, self.backend_id, self.slot_id, self.key_short)
+                be_sm.invalidate(self.slot_id)
+            elif self._cancelled:
                 log.info("Request cancelled — invalidating KV cache for model '%s' on backend '%s' slot %d (key %s)",
                          self.model_name, self.backend_id, self.slot_id, self.key_short)
                 be_sm.invalidate(self.slot_id)
@@ -767,25 +810,137 @@ class StreamReader:
             await asyncio.shield(self._cleanup())
 
 
-# ── Chat Completions ───────────────────────────────────────────────────
+# ── Chat Completions + Responses (shared pipeline) ──────────────────
+
+
+def _heuristic_messages(request_json: Optional[Dict], dialect: str) -> Optional[List[Dict]]:
+    """Role list for the save-skip heuristic, dialect-aware.
+
+    Chat requests already carry 'messages'. Responses bodies use 'input'
+    (+ optional 'instructions'); map to a role-only message list (mirrors the
+    llama.cpp responses->chat conversion closely enough for a role-count
+    heuristic — only user/assistant counts matter).
+    """
+    if not request_json:
+        return None
+    if dialect == "chat":
+        return request_json.get("messages")
+    return _responses_pseudo_messages(request_json)
+
+
+def _responses_pseudo_messages(request_json: dict) -> List[Dict[str, str]]:
+    """Role-only view of an OpenAI Responses body."""
+    out: List[Dict[str, str]] = []
+    if request_json.get("instructions"):
+        out.append({"role": "system"})
+    inputs = request_json.get("input")
+    if isinstance(inputs, str):
+        out.append({"role": "user"})
+    elif isinstance(inputs, list):
+        for item in inputs:
+            if not isinstance(item, dict):
+                continue
+            itype = item.get("type")
+            role = item.get("role")
+            if itype == "function_call_output":
+                out.append({"role": "tool"})
+            elif itype == "function_call" or role == "assistant":
+                out.append({"role": "assistant"})
+            elif role in ("user", "system", "developer"):
+                out.append({"role": role})
+            elif itype == "reasoning":
+                out.append({"role": "assistant"})
+    return out
+
+
+def _extract_usage(out: Dict, dialect: str) -> Tuple[int, int]:
+    """Extract (prompt_tokens, cached_tokens) from a completion response.
+
+    Chat completions report usage.prompt_tokens /
+    usage.prompt_tokens_details.cached_tokens; the Responses API reports
+    usage.input_tokens / usage.input_tokens_details.cached_tokens.
+    """
+    usage = out.get("usage") or {}
+    if dialect == "responses":
+        details = usage.get("input_tokens_details") or {}
+        return usage.get("input_tokens", 0), details.get("cached_tokens", 0)
+    details = usage.get("prompt_tokens_details") or {}
+    return usage.get("prompt_tokens", 0), details.get("cached_tokens", 0)
 
 
 @app.post("/v1/chat/completions")
 async def chat(req: Request):
-    sm: SlotManager = app.state.sm
-
     t0 = time.time()
-    client_ip = req.client.host if req.client else "-"
-
     raw_body = await req.body()
     request_json = json.loads(raw_body)
+    stream = bool(request_json.get("stream", False))
+    client_model = request_json.get("model") or MODEL_ID
+    request_id = str(uuid.uuid4())
+
+    messages: List[Dict] = request_json.get("messages") or []
+    tools = request_json.get("tools")
+    tool_choice = request_json.get("tool_choice")
+
+    async def _prompt_provider(client, opt):
+        return await client.apply_chat_template(
+            messages, opt.name, tools=tools, tool_choice=tool_choice)
+
+    return await _handle_generation(
+        req, request_json, stream, client_model, request_id, t0,
+        dialect="chat", prompt_provider=_prompt_provider,
+    )
+
+
+@app.post("/v1/responses")
+async def responses(req: Request):
+    """OpenAI Responses API with full KV disk caching.
+
+    Tokenization/LCP matching is delegated to the backends' patched
+    /apply-template (which converts Responses -> Chat with the exact same
+    server_chat_convert_responses_to_chatcmpl call the real /v1/responses
+    route uses), so cache keys derive from the backend's own rendered prompt —
+    no duplicated conversion logic in the proxy. Backends that predate the
+    patch degrade to pass-through (slot + in-memory cache_prompt reuse, no
+    disk save/restore).
+    """
+    t0 = time.time()
+    raw_body = await req.body()
+    request_json = json.loads(raw_body)
+    stream = bool(request_json.get("stream", False))
+    client_model = request_json.get("model") or MODEL_ID
+    request_id = str(uuid.uuid4())
+
+    async def _prompt_provider(client, opt):
+        return await client.render_responses_prompt(request_json, opt.name)
+
+    return await _handle_generation(
+        req, request_json, stream, client_model, request_id, t0,
+        dialect="responses", prompt_provider=_prompt_provider,
+    )
+
+
+async def _handle_generation(
+    req: Request,
+    request_json: Dict,
+    stream: bool,
+    client_model: str,
+    request_id: str,
+    t0: float,
+    dialect: str,
+    prompt_provider,
+) -> Any:
+    """Shared generation pipeline for chat completions and the Responses API.
+
+    The KV-cache machinery (template+tokenize -> LCP scan -> disk restore onto
+    a pinned slot -> dispatch -> save-after) is dialect-agnostic: it operates
+    on the token stream. `prompt_provider(client, opt)` yields the templated
+    prompt text for a backend (chat: /apply-template with messages+tools;
+    responses: /apply-template with the raw Responses body).
+    """
+    sm: SlotManager = app.state.sm
+    client_ip = req.client.host if req.client else "-"
     data = request_json
 
-    messages: List[Dict] = data.get("messages") or []
-    stream = bool(data.get("stream", False))
-    client_model = data.get("model") or MODEL_ID
-
-    request_id = str(uuid.uuid4())
     prompt_preview = extract_prompt_preview(request_json)
     try:
         metrics.record({
@@ -817,12 +972,44 @@ async def chat(req: Request):
         # 2. Tokenize + scan for cache hits
         first_opt = options[0]
         first_client = backend_manager.get_client(first_opt.backends[0])
+        unsupported_backends: set = set()
+        templated = None
+        first_token_ids: List[int] = []
         try:
             # In llama-swap mode these must be pinned to the model so they route via
             # /upstream/{model}/apply-template|tokenize (llama-swap 404s them at root).
-            templated = await first_client.apply_chat_template(messages, first_opt.name)
+            templated = await prompt_provider(first_client, first_opt)
             first_token_ids = await first_client.tokenize(
                 templated, add_special=True, model_name=first_opt.name)
+        except ResponsesTemplateUnsupported as e:
+            unsupported_backends.add(first_opt.backends[0])
+            log.warning("Backend %s cannot render %s prompts: %s",
+                        first_opt.backends[0], dialect, e)
+            for alt_opt in options[1:]:
+                for be_id in alt_opt.backends:
+                    alt_client = backend_manager.get_client(be_id)
+                    try:
+                        alt_templated = await prompt_provider(alt_client, alt_opt)
+                        alt_token_ids = await alt_client.tokenize(
+                            alt_templated, add_special=True, model_name=alt_opt.name)
+                    except ResponsesTemplateUnsupported:
+                        unsupported_backends.add(be_id)
+                        continue
+                    except (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError):
+                        continue
+                    templated = alt_templated
+                    first_token_ids = alt_token_ids
+                    first_opt = alt_opt
+                    first_client = alt_client
+                    break
+                if templated is not None:
+                    break
+            if templated is None:
+                log.error(
+                    "No backend supports %s prompt rendering for model '%s' — serving pass-through WITHOUT KV disk cache (%d unsupported: %s)",
+                    dialect, client_model, len(unsupported_backends), sorted(unsupported_backends),
+                )
+                first_token_ids = []
         except httpx.HTTPStatusError as exc:
             detail = exc.response.text or str(exc)
             log.warning("Backend %s returned %d for model '%s': %s",
@@ -846,6 +1033,49 @@ async def chat(req: Request):
             return JSONResponse({"error": "backend unreachable"}, status_code=503)
         prompt_tokens = len(first_token_ids)
         canonical_name = first_opt.name
+        cache_enabled = templated is not None
+
+        # Size-based reroute (ROUTE_RULES): a prompt that no longer fits this
+        # model's context is served by a larger-context sibling of the same
+        # weights instead of being rejected with a 400. Decided here because the
+        # backend's own token count is now known, and before the cache scan so
+        # slots and restore keys follow the model that actually serves.
+        reroute_target = routing.pick_target(
+            client_model, canonical_name, prompt_tokens,
+            request_json.get("max_tokens") or request_json.get("max_output_tokens"),
+            getattr(first_opt, "n_ctx", 0),
+            ROUTE_RULES, ROUTE_RESERVE_TOKENS)
+        if reroute_target:
+            target_options = backend_manager.get_discovered_models(reroute_target)
+            if not target_options:
+                await backend_manager.discover_models()
+                target_options = backend_manager.get_discovered_models(reroute_target)
+            if not target_options:
+                log.warning("Reroute '%s' -> '%s' skipped: target model not discovered",
+                            canonical_name, reroute_target)
+            else:
+                prev_state = (options, first_opt, first_client, templated,
+                              first_token_ids, prompt_tokens, canonical_name,
+                              cache_enabled)
+                prev_ctx = getattr(first_opt, "n_ctx", 0)
+                try:
+                    first_opt = target_options[0]
+                    first_client = backend_manager.get_client(first_opt.backends[0])
+                    templated = await prompt_provider(first_client, first_opt)
+                    first_token_ids = await first_client.tokenize(
+                        templated, add_special=True, model_name=first_opt.name)
+                except Exception as exc:  # noqa: BLE001 - fall back, never fail the request
+                    log.warning("Reroute '%s' -> '%s' failed (%s); serving the requested model",
+                                canonical_name, reroute_target, exc)
+                    (options, first_opt, first_client, templated, first_token_ids,
+                     prompt_tokens, canonical_name, cache_enabled) = prev_state
+                else:
+                    options = target_options
+                    prompt_tokens = len(first_token_ids)
+                    canonical_name = first_opt.name
+                    cache_enabled = templated is not None
+                    log.info("Rerouted '%s' -> '%s': %d prompt tokens no longer fit %d ctx",
+                             client_model, canonical_name, prompt_tokens, prev_ctx)
 
         restore_key = None
         restore_backend = None
@@ -857,93 +1087,113 @@ async def chat(req: Request):
         backend_token_ids: Dict[str, List[int]] = {}
         backend_blocks: Dict[str, List[str]] = {}
 
-        for opt in options:
-            for be_id in opt.backends:
-                opt_client = backend_manager.get_client(be_id)
-                try:
-                    opt_templated = await opt_client.apply_chat_template(messages, opt.name)
-                    opt_token_ids = await opt_client.tokenize(
-                        opt_templated, add_special=True, model_name=opt.name)
-                except (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError):
-                    log.warning("Backend %s error, skipping for model '%s' from client %s",
-                                be_id, opt.name, client_ip)
-                    scan_diagnostics.append({
+        if cache_enabled:
+            for opt in options:
+                for be_id in opt.backends:
+                    opt_client = backend_manager.get_client(be_id)
+                    try:
+                        opt_templated = await prompt_provider(opt_client, opt)
+                        opt_token_ids = await opt_client.tokenize(
+                            opt_templated, add_special=True, model_name=opt.name)
+                    except ResponsesTemplateUnsupported as e:
+                        unsupported_backends.add(be_id)
+                        log.warning("Backend %s cannot render %s prompts (%s) — skipping for cache",
+                                    be_id, dialect, e)
+                        scan_diagnostics.append({
+                            "model": opt.name, "backend": be_id,
+                            "status": "responses_unsupported",
+                        })
+                        continue
+                    except (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError):
+                        log.warning("Backend %s error, skipping for model '%s' from client %s",
+                                    be_id, opt.name, client_ip)
+                        scan_diagnostics.append({
+                            "model": opt.name, "backend": be_id,
+                            "status": "unreachable",
+                        })
+                        continue
+                    opt_blocks = hs.block_hashes_from_tokens(opt_token_ids, WORDS_PER_BLOCK)
+                    backend_token_ids[be_id] = opt_token_ids
+                    backend_blocks[be_id] = opt_blocks
+                    diag_entry: Dict[str, Any] = {
                         "model": opt.name, "backend": be_id,
-                        "status": "unreachable",
-                    })
-                    continue
-                opt_blocks = hs.block_hashes_from_tokens(opt_token_ids, WORDS_PER_BLOCK)
-                backend_token_ids[be_id] = opt_token_ids
-                backend_blocks[be_id] = opt_blocks
-                diag_entry: Dict[str, Any] = {
-                    "model": opt.name, "backend": be_id,
-                    "n_blocks": len(opt_blocks), "n_tokens": len(opt_token_ids),
-                }
+                        "n_blocks": len(opt_blocks), "n_tokens": len(opt_token_ids),
+                    }
 
-                # Skip cache-hit lookups for backends with cache disabled (cache_max_size_gb == 0)
-                if backend_manager.cache_enabled(be_id):
-                    cand = kv_meta.find_best_restore_candidate(opt_blocks, WORDS_PER_BLOCK, LCP_TH, opt.name, be_id)
-                    if cand:
-                        diag_entry["cache_file_key"] = cand[0][:16]
-                        diag_entry["cache_file_ratio"] = round(cand[1], 4)
-                        if cand[1] > best_ratio:
-                            best_ratio = cand[1]
-                            restore_key = cand[0]
-                            restore_backend = be_id
-                            canonical_name = opt.name
-                            hit_type = CacheHitType.DISK_RESTORE
-                            log.info("Cache hit: key '%s' (model '%s', backend '%s', ratio %.3f) — replacing previous best",
-                                     restore_key[:16], canonical_name, restore_backend, best_ratio)
+                    # Skip cache-hit lookups for backends with cache disabled (cache_max_size_gb == 0)
+                    if backend_manager.cache_enabled(be_id):
+                        cand = kv_meta.find_best_restore_candidate(
+                            opt_blocks, WORDS_PER_BLOCK, LCP_TH,
+                            routing.cache_namespace(opt.name, ROUTE_RULES),
+                            be_id, getattr(opt, "n_ctx", 0))
+                        if cand:
+                            diag_entry["cache_file_key"] = cand[0][:16]
+                            diag_entry["cache_file_ratio"] = round(cand[1], 4)
+                            if cand[1] > best_ratio:
+                                best_ratio = cand[1]
+                                restore_key = cand[0]
+                                restore_backend = be_id
+                                canonical_name = opt.name
+                                hit_type = CacheHitType.DISK_RESTORE
+                                log.info("Cache hit: key '%s' (model '%s', backend '%s', ratio %.3f) — replacing previous best",
+                                         restore_key[:16], canonical_name, restore_backend, best_ratio)
+                        else:
+                            diag_entry["cache_file_ratio"] = None
+
+                        # Check pending slots for cache hits. The tracked KV is
+                        # only valid for the model process that produced it, so
+                        # drop it first if llama-swap has swapped models behind
+                        # this backend (e.g. a reroute to the long variant).
+                        be_sm = sm.get(be_id)
+                        be_sm.note_model(opt.name)
+                        pending_ratios: List[Dict[str, Any]] = []
+                        for slot_id, kv_blocks in be_sm.get_kv_states().items():
+                            if len(opt_blocks) < len(kv_blocks):
+                                pending_ratios.append({"slot": slot_id, "lcp_blocks": 0,
+                                                      "slot_blocks": len(kv_blocks), "ratio": 0.0})
+                                continue
+                            lcp = hs.lcp_blocks(opt_blocks, kv_blocks)
+                            ratio = lcp / len(opt_blocks)
+                            pending_ratios.append({"slot": slot_id, "lcp_blocks": lcp,
+                                                  "slot_blocks": len(kv_blocks), "ratio": round(ratio, 4)})
+                            # A pending-slot hit means "the slot's KV is already in memory,
+                            # so skip the disk restore". That is only reliable while the
+                            # SAME model process (and its KV state) is still resident. On a
+                            # cold restart the tracked slot KV is stale and the fresh process
+                            # has nothing, so skipping restore would silently lose the cache.
+                            # A disk restore, by contrast, works across process restarts and
+                            # is strictly more robust. Prefer the disk restore: only let a
+                            # pending slot override it when its ratio is STRICTLY higher than
+                            # the disk match (a perfect in-memory slot beats a partial disk
+                            # hit), never on a tie (both 1.0) where restoring from disk is the
+                            # safe, restart-proof choice.
+                            if ratio >= LCP_TH and ratio > best_ratio:
+                                prev_best = best_ratio
+                                best_ratio = ratio
+                                restore_key = None
+                                restore_backend = be_id
+                                canonical_name = opt.name
+                                hit_type = CacheHitType.SKIP
+                                log.info("Pending slot cache hit: model '%s', backend '%s', slot %d, ratio %.3f (strictly > prev %.3f)",
+                                         canonical_name, restore_backend, slot_id, ratio, prev_best)
+                        diag_entry["pending_slots"] = pending_ratios
                     else:
                         diag_entry["cache_file_ratio"] = None
-
-                    # Check pending slots for cache hits
-                    be_sm = sm.get(be_id)
-                    pending_ratios: List[Dict[str, Any]] = []
-                    for slot_id, kv_blocks in be_sm.get_kv_states().items():
-                        if len(opt_blocks) < len(kv_blocks):
-                            pending_ratios.append({"slot": slot_id, "lcp_blocks": 0,
-                                                  "slot_blocks": len(kv_blocks), "ratio": 0.0})
-                            continue
-                        lcp = hs.lcp_blocks(opt_blocks, kv_blocks)
-                        ratio = lcp / len(opt_blocks)
-                        pending_ratios.append({"slot": slot_id, "lcp_blocks": lcp,
-                                              "slot_blocks": len(kv_blocks), "ratio": round(ratio, 4)})
-                        # A pending-slot hit means "the slot's KV is already in memory,
-                        # so skip the disk restore". That is only reliable while the
-                        # SAME model process (and its KV state) is still resident. On a
-                        # cold restart the tracked slot KV is stale and the fresh process
-                        # has nothing, so skipping restore would silently lose the cache.
-                        # A disk restore, by contrast, works across process restarts and
-                        # is strictly more robust. Prefer the disk restore: only let a
-                        # pending slot override it when its ratio is STRICTLY higher than
-                        # the disk match (a perfect in-memory slot beats a partial disk
-                        # hit), never on a tie (both 1.0) where restoring from disk is the
-                        # safe, restart-proof choice.
-                        if ratio >= LCP_TH and ratio > best_ratio:
-                            prev_best = best_ratio
-                            best_ratio = ratio
-                            restore_key = None
-                            restore_backend = be_id
-                            canonical_name = opt.name
-                            hit_type = CacheHitType.SKIP
-                            log.info("Pending slot cache hit: model '%s', backend '%s', slot %d, ratio %.3f (strictly > prev %.3f)",
-                                     canonical_name, restore_backend, slot_id, ratio, prev_best)
-                    diag_entry["pending_slots"] = pending_ratios
-                else:
-                    diag_entry["cache_file_ratio"] = None
-                    diag_entry["pending_slots"] = []
-                scan_diagnostics.append(diag_entry)
-                be_best = diag_entry.get("cache_file_ratio") or 0.0
-                for ps in diag_entry.get("pending_slots", []):
-                    if ps["ratio"] > be_best:
-                        be_best = ps["ratio"]
-                if be_best > 0:
-                    backend_cache_ratios[be_id] = be_best
+                        diag_entry["pending_slots"] = []
+                    scan_diagnostics.append(diag_entry)
+                    be_best = diag_entry.get("cache_file_ratio") or 0.0
+                    for ps in diag_entry.get("pending_slots", []):
+                        if ps["ratio"] > be_best:
+                            be_best = ps["ratio"]
+                    if be_best > 0:
+                        backend_cache_ratios[be_id] = be_best
+        else:
+            log.error("KV disk caching disabled for %s model '%s' (no backend supports prompt rendering)",
+                      dialect, client_model)
 
         log.info(
-            "Chat request from %s: model '%s', %d tokens, restore key=%s on backend %s",
-            client_ip, client_model, prompt_tokens,
+            "%s request from %s: model '%s', %d tokens, restore key=%s on backend %s",
+            dialect, client_ip, client_model, prompt_tokens,
             restore_key[:16] if restore_key else None,
             restore_backend,
         )
@@ -953,6 +1203,8 @@ async def chat(req: Request):
         for opt in options:
             for be_id in opt.backends:
                 if restore_backend and be_id == restore_backend:
+                    continue
+                if be_id in unsupported_backends:
                     continue
                 candidate_backends.append((be_id, opt.name))
 
@@ -964,6 +1216,13 @@ async def chat(req: Request):
                 backend_manager.get_backend_latency_ema(cb[0]),
             ),
         )
+
+        if not candidate_backends:
+            log.warning(
+                "No candidate backends for %s model '%s' — falling back to first option backend '%s' (pass-through)",
+                dialect, client_model, first_opt.backends[0],
+            )
+            candidate_backends = [(first_opt.backends[0], first_opt.name)]
 
         # 6. Acquire slot (cache backend first, then fallbacks)
         g, restored, skip_restore_diag, prev_kv = await asyncio.wait_for(
@@ -989,8 +1248,12 @@ async def chat(req: Request):
 
     # Derive key and blocks from serving backend's tokenization
     serving_token_ids = backend_token_ids.get(be_id, first_token_ids)
-    key = hs.meta_key(model_name, serving_token_ids)
-    blocks = hs.block_hashes_from_tokens(serving_token_ids, WORDS_PER_BLOCK)
+    # Cache keys use the namespace, not the concrete model, so siblings that
+    # share a cache_group (e.g. the 262k and 524k Inkling builds) can restore
+    # each other's prefixes. Dispatch still uses the concrete model_name.
+    cache_ns = routing.cache_namespace(model_name, ROUTE_RULES)
+    key = hs.meta_key(cache_ns, serving_token_ids) if serving_token_ids else None
+    blocks = hs.block_hashes_from_tokens(serving_token_ids, WORDS_PER_BLOCK) if serving_token_ids else None
 
     # Determine routing reason for metrics
     if hit_type == CacheHitType.SKIP and be_id == restore_backend:
@@ -1003,10 +1266,10 @@ async def chat(req: Request):
         routing_reason = "cache_backend_unavailable"
 
     if restore_key is None and restore_backend is None:
-        log.info("No cache hit: using key '%s' for model '%s' (client model '%s')", key[:16], model_name, client_model)
+        log.info("No cache hit: using key '%s' for model '%s' (client model '%s')", key[:16] if key else None, model_name, client_model)
 
     log.info("Slot acquired: model '%s' on backend '%s' slot %d, restored=%s, save_key='%s', canonical_name='%s'",
-             model_name, be_id, slot_id, restored, key[:16], canonical_name)
+             model_name, be_id, slot_id, restored, key[:16] if key else None, canonical_name)
 
     # Update arrival record with routing decision + diagnostics
     try:
@@ -1045,16 +1308,17 @@ async def chat(req: Request):
     body["cache_prompt"] = True
 
     log.info(
-        "Dispatching request from client %s: model '%s' on backend '%s' slot %d, restore=%s, restored=%s",
-        client_ip, model_name, be_id, slot_id,
+        "Dispatching %s request from client %s: model '%s' on backend '%s' slot %d, restore=%s, restored=%s",
+        dialect, client_ip, model_name, be_id, slot_id,
         restore_key[:16] if restore_key else None, restored,
     )
 
+    completions = client.responses_completions if dialect == "responses" else client.chat_completions
     _reader_created = False
     _slot_released = False
     try:
         if stream:
-            resp = await client.chat_completions(
+            resp = await completions(
                 body, slot_id=slot_id, stream=True,
             )
             if resp.status_code != 200:
@@ -1087,7 +1351,8 @@ async def chat(req: Request):
                                    restore_key=restore_key, restore_backend=restore_backend,
                                    t0=t0, request_json=request_json,
                                    request_id=request_id, routing_reason=routing_reason,
-                                   backend_cache_ratios=backend_cache_ratios)
+                                   backend_cache_ratios=backend_cache_ratios,
+                                   dialect=dialect)
             gen = reader.stream()
             _reader_created = True
 
@@ -1100,7 +1365,7 @@ async def chat(req: Request):
             )
 
         else:
-            out = await client.chat_completions(
+            out = await completions(
                 body, slot_id=slot_id, stream=False,
             )
             if not isinstance(out, dict):
@@ -1130,10 +1395,7 @@ async def chat(req: Request):
             llm_prompt_tokens = 0
             cached_tokens = 0
             if hit_type:
-                usage = out.get("usage") or {}
-                pt_details = usage.get("prompt_tokens_details") or {}
-                cached_tokens = pt_details.get("cached_tokens", 0)
-                llm_prompt_tokens = usage.get("prompt_tokens", 0)
+                llm_prompt_tokens, cached_tokens = _extract_usage(out, dialect)
                 log.info(
                     "Recompute check for model '%s' slot %d: cached_tokens=%d, request_prompt_tokens=%d (llm=%d), ratio=%.3f",
                     model_name, slot_id, cached_tokens, prompt_tokens, llm_prompt_tokens,
@@ -1147,7 +1409,7 @@ async def chat(req: Request):
                         "Recompute detected for model '%s' on backend '%s' slot %d (key %s): "
                         "cached_tokens=%d llm_prompt_tokens=%d cache_n_tokens=%d, "
                         "KV cache restore was partial/useless",
-                        model_name, be_id, slot_id, key[:16],
+                        model_name, be_id, slot_id, key[:16] if key else None,
                         cached_tokens, llm_prompt_tokens, cache_n_tokens,
                     )
                     if restore_key and restore_backend:
@@ -1156,24 +1418,30 @@ async def chat(req: Request):
             save_ok = False
             cache_size = 0
             serving_be_ratio = backend_cache_ratios.get(be_id, 0.0)
-            if should_skip_save_heuristic(request_json.get("messages") if request_json else None):
-                be_sm.mark_save_skipped(slot_id,
-                                        (key, blocks, prompt_tokens, hit_type, serving_be_ratio, recompute_happened))
-            elif should_save_cache(serving_be_ratio, recompute_happened):
-                try:
-                    ok, cache_size = await be_sm.save_after(
-                        model_name, slot_id, key, blocks, prompt_tokens,
-                    )
-                    save_ok = ok
-                except asyncio.CancelledError:
-                    log.warning("Cache save cancelled for model '%s' on backend '%s' slot %d",
-                                model_name, be_id, slot_id)
-                except Exception as e:
-                    log.warning("Cache save failed for model '%s' on backend '%s' slot %d: %s",
-                                model_name, be_id, slot_id, e)
+            if key and blocks:
+                if should_skip_save_heuristic(_heuristic_messages(request_json, dialect)):
+                    be_sm.mark_save_skipped(slot_id,
+                                            (key, blocks, prompt_tokens, hit_type, serving_be_ratio, recompute_happened))
+                elif should_save_cache(serving_be_ratio, recompute_happened):
+                    try:
+                        ok, cache_size = await be_sm.save_after(
+                            model_name, slot_id, key, blocks, prompt_tokens,
+                        )
+                        save_ok = ok
+                    except asyncio.CancelledError:
+                        log.warning("Cache save cancelled for model '%s' on backend '%s' slot %d",
+                                    model_name, be_id, slot_id)
+                    except Exception as e:
+                        log.warning("Cache save failed for model '%s' on backend '%s' slot %d: %s",
+                                    model_name, be_id, slot_id, e)
+                else:
+                    be_sm.mark_save_skipped(slot_id,
+                                             (key, blocks, prompt_tokens, hit_type, serving_be_ratio, recompute_happened))
             else:
-                be_sm.mark_save_skipped(slot_id,
-                                         (key, blocks, prompt_tokens, hit_type, serving_be_ratio, recompute_happened))
+                log.info(
+                    "Skipping cache save for model '%s' on backend '%s' slot %d: no cache key (pass-through)",
+                    model_name, be_id, slot_id,
+                )
 
             prompt_preview = extract_prompt_preview(request_json)
             latency_ms = (time.time() - t0) * 1000
@@ -1202,8 +1470,8 @@ async def chat(req: Request):
             return JSONResponse(content=out, status_code=200)
 
     except httpx.TimeoutException as e:
-        log.exception("Chat timeout for client %s, model '%s' on backend '%s' slot %d (key %s): %s",
-                       client_ip, model_name, be_id, slot_id, key[:16], e)
+        log.exception("%s timeout for client %s, model '%s' on backend '%s' slot %d (key %s): %s",
+                       dialect, client_ip, model_name, be_id, slot_id, key[:16] if key else None, e)
         # Timeout — request may have been partially processed, don't restore KV state
         metrics.record({
             "request_id": request_id,
@@ -1217,7 +1485,7 @@ async def chat(req: Request):
         return JSONResponse({"error": str(e)}, status_code=504)
     except (httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadError) as e:
         log.exception("Backend connection error for client %s, model '%s' on backend '%s' slot %d (key %s): %s",
-                      client_ip, model_name, be_id, slot_id, key[:16], e)
+                      client_ip, model_name, be_id, slot_id, key[:16] if key else None, e)
         # Connection error — request never reached backend, restore previous KV state
         if prev_kv is not None:
             be_sm.set_kv_state(slot_id, prev_kv)
@@ -1238,8 +1506,8 @@ async def chat(req: Request):
         })
         return JSONResponse({"error": "backend connection failed"}, status_code=503)
     except Exception as e:
-        log.exception("Chat error for client %s, model '%s' on backend '%s' slot %d (key %s): %s",
-                       client_ip, model_name, be_id, slot_id, key[:16], e)
+        log.exception("%s error for client %s, model '%s' on backend '%s' slot %d (key %s): %s",
+                       dialect, client_ip, model_name, be_id, slot_id, key[:16] if key else None, e)
         # Generic error — request may or may not have reached backend, restore to be safe
         if prev_kv is not None:
             be_sm.set_kv_state(slot_id, prev_kv)

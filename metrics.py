@@ -51,19 +51,18 @@ def _extract_from_content(content) -> str:
 
 
 def extract_prompt_preview(request_json: dict) -> str:
-    """Extract a prompt preview string from a chat request JSON.
+    """Extract a prompt preview string from a chat or Responses request JSON.
 
-    Scans messages in reverse order, returning the text content of the most
-    recent user or assistant message. Checks ``content`` first, then falls
-    back to ``reasoning_content`` for messages that use it (e.g. reasoning
-    models like DeepSeek R1).
+    Chat: scans messages in reverse, returning the text content of the most
+    recent user or assistant message (content first, then reasoning_content).
 
-    Args:
-        request_json: The full request body containing a "messages" list.
+    Responses: handles the Responses body shape (`input` string or item list,
+    plus optional `instructions`), mirroring the chat logic for the most recent
+    text-bearing input item.
 
     Returns:
         A preview string (up to 200 chars), or empty string if no suitable
-        message was found.
+        text was found.
     """
     if not request_json:
         return ""
@@ -74,6 +73,21 @@ def extract_prompt_preview(request_json: dict) -> str:
             if preview:
                 return preview
             preview = _extract_from_content(msg.get("reasoning_content", ""))
+            if preview:
+                return preview
+
+    # OpenAI Responses API body
+    inputs = request_json.get("input")
+    if isinstance(inputs, str):
+        preview = _extract_from_content(inputs)
+        if preview:
+            return preview
+    elif isinstance(inputs, list):
+        for item in reversed(inputs):
+            if not isinstance(item, dict):
+                continue
+            content = item.get("content")
+            preview = _extract_from_content(content)
             if preview:
                 return preview
     return ""

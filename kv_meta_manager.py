@@ -179,8 +179,15 @@ class KVMetaManager:
         th: float,
         model_id: str,
         backend_id: str,
+        max_tokens: int = 0,
     ) -> Optional[Tuple[str, float]]:
-        """Find the best restore candidate among meta files for the CURRENT model+backend only."""
+        """Find the best restore candidate among meta files for the CURRENT model+backend only.
+
+        ``max_tokens`` (destination context size) skips entries saved with more
+        tokens than the destination could hold: llama.cpp refuses to restore
+        those ("not enough cells"), so offering them only produces errors. This
+        matters when a short- and long-context sibling share a cache namespace.
+        """
         metas = self.scan_all_meta(backend_id)
         best_key: Optional[str] = None
         best_ratio = 0.0
@@ -192,6 +199,8 @@ class KVMetaManager:
             if meta.get("backend") != backend_id:
                 continue
             if int(meta.get("wpb") or 0) != wpb:
+                continue
+            if max_tokens > 0 and int(meta.get("n_tokens") or 0) > max_tokens:
                 continue
 
             cand_blocks = meta.get("blocks") or []
