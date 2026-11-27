@@ -279,3 +279,17 @@ func TestRoundTo3(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveMetaDir(t *testing.T) {
+	// An absolute META_DIR must be preserved: joining it with the working
+	// directory (the old behaviour) wrote into ./tmp/... instead.
+	if got := proxycache.ResolveMetaDir("/var/tmp/proxycache-meta", "/work"); got != "/var/tmp/proxycache-meta" {
+		t.Errorf("absolute = %q, want /var/tmp/proxycache-meta", got)
+	}
+	if got := proxycache.ResolveMetaDir("kv_meta", "/work"); got != "/work/kv_meta" {
+		t.Errorf("relative = %q, want /work/kv_meta", got)
+	}
+	if got := proxycache.ResolveMetaDir("", "/work"); got != "/work/kv_meta" {
+		t.Errorf("unset = %q, want /work/kv_meta", got)
+	}
+}

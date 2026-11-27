@@ -8,3 +8,5 @@ proxycache.exe
 *.exe~
 proxycache-linux
 cache-agent-linux
+
+tmp/

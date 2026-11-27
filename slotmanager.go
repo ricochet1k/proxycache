@@ -911,7 +911,18 @@ func (s *SlotManager) InitFromDisk() {
 // RefreshSlotCounts queries slot counts for each discovered model+backend pair
 // and updates the pools.
 func (s *SlotManager) RefreshSlotCounts() {
-	slotCounts, err := backendManager.RefreshSlotCounts()
+	s.refreshSlotCounts(nil)
+}
+
+// RefreshSlotCountsFor refreshes the pools for exactly these models. In
+// llama-swap mode this is the only safe scope for a request path: polling a
+// cold model's slots force-loads it and evicts the active one.
+func (s *SlotManager) RefreshSlotCountsFor(models []string) {
+	s.refreshSlotCounts(models)
+}
+
+func (s *SlotManager) refreshSlotCounts(models []string) {
+	slotCounts, err := backendManager.RefreshSlotCountsFor(models)
 	if err != nil {
 		logWarn("slot_manager", "Failed to refresh slot counts: %s — proceeding with existing pool state", err)
 		slotCounts = nil

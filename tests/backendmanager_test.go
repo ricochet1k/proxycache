@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"proxycache"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -334,6 +335,120 @@ func TestDiscoverModelsNonRouterMode(t *testing.T) {
 	}
 	if len(models) != 1 || models[0].Name != "llama-3.1" || models[0].NCtx != 4096 {
 		t.Errorf("got %+v", models)
+	}
+}
+
+func TestDiscoverModelsLlamaSwapMode(t *testing.T) {
+	old := proxycache.BackendMode
+	proxycache.BackendMode = "llama-swap"
+	defer func() { proxycache.BackendMode = old }()
+
+	payload := map[string]any{"data": []any{
+		map[string]any{"id": "inkling-2-mini", "status": map[string]any{"value": "unloaded"},
+			"meta": map[string]any{"llamaswap": map[string]any{"n_ctx": float64(262144)}}},
+		map[string]any{"id": "inkling-2-mini-524k", "status": map[string]any{"value": "loaded"},
+			"meta": map[string]any{"llamaswap": map[string]any{"n_ctx": float64(524288)}}},
+		map[string]any{"id": "no-meta-model"},
+	}}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			t.Errorf("unexpected path %q", r.URL.Path)
+		}
+		proxycache.WriteJSON(w, 200, payload)
+	}))
+	defer srv.Close()
+
+	client := proxycache.NewLlamaClient(srv.URL)
+	models, err := client.DiscoverModels(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(models) != 3 {
+		t.Fatalf("got %d models, want 3 (unloaded models must be listed too): %+v", len(models), models)
+	}
+	want := map[string]int{
+		"inkling-2-mini":      262144,
+		"inkling-2-mini-524k": 524288,
+		"no-meta-model":       proxycache.DefaultNCtx,
+	}
+	for _, m := range models {
+		if m.NCtx != want[m.Name] {
+			t.Errorf("%s n_ctx = %d, want %d", m.Name, m.NCtx, want[m.Name])
+		}
+	}
+}
+
+func TestRefreshSlotCountsLlamaSwapWarmOnly(t *testing.T) {
+	oldMode := proxycache.BackendMode
+	proxycache.BackendMode = "llama-swap"
+	defer func() { proxycache.BackendMode = oldMode }()
+
+	var mu sync.Mutex
+	polled := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/v1/models":
+			proxycache.WriteJSON(w, 200, map[string]any{"data": []any{
+				map[string]any{"id": "warm", "status": map[string]any{"value": "loaded"},
+					"meta": map[string]any{"llamaswap": map[string]any{"n_ctx": float64(262144)}}},
+				map[string]any{"id": "cold", "status": map[string]any{"value": "unloaded"},
+					"meta": map[string]any{"llamaswap": map[string]any{"n_ctx": float64(262144)}}},
+			}})
+		case strings.HasPrefix(r.URL.Path, "/upstream/"):
+			parts := strings.Split(r.URL.Path, "/")
+			model := parts[2]
+			mu.Lock()
+			polled[model]++
+			mu.Unlock()
+			if len(parts) == 4 && parts[3] == "slots" {
+				proxycache.WriteJSON(w, 200, []any{map[string]any{"id": 0}})
+				return
+			}
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	bm := proxycache.NewBackendManager([]map[string]any{{"url": srv.URL, "cache_dir": t.TempDir()}})
+	t.Cleanup(bm.Close)
+	for _, k := range bm.Keys() {
+		bm.BackendState[k] = true
+	}
+	if err := bm.DiscoverModels(); err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+
+	if _, err := bm.RefreshSlotCounts(); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	mu.Lock()
+	warm, coldAfterWarm := polled["warm"], polled["cold"]
+	mu.Unlock()
+	if warm == 0 {
+		t.Error("warm model was not polled")
+	}
+	if coldAfterWarm != 0 {
+		t.Errorf("unloaded model was polled during an unscoped refresh (%d times) — that would force llama-swap to load it", coldAfterWarm)
+	}
+
+	// An explicit scope must poll even a cold model: that is how a request
+	// for an unloaded model gets its slot pool.
+	mu.Lock()
+	polled = map[string]int{}
+	mu.Unlock()
+	if _, err := bm.RefreshSlotCountsFor([]string{"cold"}); err != nil {
+		t.Fatalf("refresh for cold: %v", err)
+	}
+	mu.Lock()
+	coldExplicit, warmExplicit := polled["cold"], polled["warm"]
+	mu.Unlock()
+	if coldExplicit == 0 {
+		t.Error("explicit cold-model refresh did not poll it")
+	}
+	if warmExplicit != 0 {
+		t.Errorf("explicit refresh touched an out-of-scope model (%d polls)", warmExplicit)
 	}
 }
 

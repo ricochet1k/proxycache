@@ -171,3 +171,31 @@ pre-existing test isolation, not this change; `-count=1` is the supported run.
   service behaves identically with the same `ROUTE_RULES`.
 - No live requests were made to `127.0.0.1:8081/8181`, no services or units were
   touched, and no GPU was used; verification is `go test` only.
+
+## Follow-up: llama-swap mode parity (found by live testing)
+
+Running the port against the real llama-swap exposed three gaps that the
+upstream Go tree never hit (it was written for direct llama-server / ninfer
+backends). Without them the Go service cannot replace the Python one here:
+
+1. `DiscoverModels` in llama-swap mode ignored the listing: it tried the router
+   `/models` endpoint (loaded-only) and then returned only the *first*
+   `/v1/models` entry with `meta.n_ctx` (llama-swap nests it under
+   `meta.llamaswap.n_ctx`). `llama-swap` now returns **all** configured models,
+   loaded or not, with the served context. (`fix(llamaclient)`)
+2. `/apply-template`, `/tokenize` and `/slots` were requested at the backend
+   root; llama-swap serves them only under `/upstream/{model}/...` (root → 404).
+   Added `upstreamPath()` and pinned every call to the model.
+3. Slot polling fanned out to every discovered model. In llama-swap that GET
+   force-loads the model and evicts the active one (the Python service had the
+   same bug and fixed it). Discovery now records `status.value` per
+   model+backend, unscoped refreshes poll **warm models only**, and the request
+   path calls `RefreshSlotCountsFor([]string{model})`.
+
+Live verification (Go binary, real llama-swap, temp cache/meta):
+- `/v1/models`: 18 entries, correct `n_ctx`, `alias_of` on synthetic aliases.
+- 16,924-token prompt on the 262k model → 393 t/s prefill, cache saved under
+  namespace `inkling`.
+- Forced reroute → `Rerouted 'inkling-2-mini' -> 'inkling-2-mini-524k'`,
+  `Invalidating pending slot KV state … model changed`, disk restore ok,
+  follow-up `prompt_n=30`, correct answer. No cross-model prefill.

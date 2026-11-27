@@ -600,12 +600,12 @@ func (d *RequestDispatcher) rescanMigratedTarget(req *ProcRequest, target string
 		// now — for the scan below, and so the worker's save key uses this
 		// backend's tokenizer instead of falling back to the sizing backend's.
 		client := backendManager.GetClient(target)
-		templated, err := client.ApplyChatTemplate(ctx, req.messages)
+		templated, err := client.ApplyChatTemplate(ctx, req.messages, modelName)
 		if err != nil {
 			logWarn("matcher", "Migration rescan: tokenize on target '%s' failed for request %s: %v", target, req.requestID, err)
 			return
 		}
-		tokenIDs, err := client.Tokenize(ctx, templated, true)
+		tokenIDs, err := client.Tokenize(ctx, templated, true, modelName)
 		if err != nil {
 			logWarn("matcher", "Migration rescan: tokenize on target '%s' failed for request %s: %v", target, req.requestID, err)
 			return
@@ -724,11 +724,11 @@ func (d *RequestDispatcher) sizeOnTarget(req *ProcRequest, opt *DiscoveredModel,
 		return nil, approximatePromptTokens(req.messages), nil
 	}
 	client := backendManager.GetClient(beID)
-	templated, err := client.ApplyChatTemplate(ctx, req.messages)
+	templated, err := client.ApplyChatTemplate(ctx, req.messages, opt.Name)
 	if err != nil {
 		return nil, 0, err
 	}
-	tokenIDs, err = client.Tokenize(ctx, templated, true)
+	tokenIDs, err = client.Tokenize(ctx, templated, true, opt.Name)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -775,12 +775,12 @@ func (d *RequestDispatcher) match(req *ProcRequest) (*RouteDecision, bool) {
 		logInfo("matcher", "Approximate prompt sizing: ~%d tokens for model '%s' (no live cache-enabled backend)", promptTokens, req.clientModel)
 	} else {
 		firstClient := bm.GetClient(firstBeID)
-		templated, err := firstClient.ApplyChatTemplate(scanCtx, req.messages)
+		templated, err := firstClient.ApplyChatTemplate(scanCtx, req.messages, firstOpt.Name)
 		if err != nil {
 			d.handleTokenizeError(req, err)
 			return nil, false
 		}
-		firstTokenIDs, err = firstClient.Tokenize(scanCtx, templated, true)
+		firstTokenIDs, err = firstClient.Tokenize(scanCtx, templated, true, firstOpt.Name)
 		if err != nil {
 			d.handleTokenizeError(req, err)
 			return nil, false
@@ -870,9 +870,9 @@ func (d *RequestDispatcher) match(req *ProcRequest) (*RouteDecision, bool) {
 			var optTemplated string
 			var tErr error
 			if bm.CacheEnabled(beID) {
-				optTemplated, tErr = optClient.ApplyChatTemplate(scanCtx, req.messages)
+				optTemplated, tErr = optClient.ApplyChatTemplate(scanCtx, req.messages, opt.Name)
 				if tErr == nil {
-					optTokenIDs, tErr = optClient.Tokenize(scanCtx, optTemplated, true)
+					optTokenIDs, tErr = optClient.Tokenize(scanCtx, optTemplated, true, opt.Name)
 				}
 				if tErr == nil {
 					optBlocks = BlockHashesFromTokens(optTokenIDs, WordsPerBlock)

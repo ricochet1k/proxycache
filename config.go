@@ -40,7 +40,7 @@ func initBackends() {
 var (
 	WordsPerBlock               = EnvInt("WORDS_PER_BLOCK", 100)
 	LCPTh                       = EnvFloat("LCP_TH", 0.4)
-	MetaDir                     = filepath.Join(mustGetwd(), EnvStr("META_DIR", "kv_meta"))
+	MetaDir                     = ResolveMetaDir(os.Getenv("META_DIR"), mustGetwd())
 	RequestTimeout              = EnvFloat("REQUEST_TIMEOUT", 600)
 	ModelID                     = EnvStr("MODEL_ID", "llama.cpp")
 	BackendMode                 = EnvStr("BACKEND_MODE", "llama-cpp")
@@ -102,6 +102,19 @@ var (
 func init() {
 	initBackends()
 	os.MkdirAll(MetaDir, 0o755)
+}
+
+// ResolveMetaDir maps the META_DIR env value to a filesystem path. An absolute
+// path is used as-is (the Python service accepted one); a relative path — or ""
+// — resolves against the working directory, matching the historical ./kv_meta.
+func ResolveMetaDir(raw, cwd string) string {
+	if raw == "" {
+		raw = "kv_meta"
+	}
+	if filepath.IsAbs(raw) {
+		return raw
+	}
+	return filepath.Join(cwd, raw)
 }
 
 func mustGetwd() string {

@@ -31,6 +31,11 @@ type DiscoveredModel struct {
 	TotalSlots     int
 	LastDiscovered float64
 	Synthetic      bool
+	// LoadedOn reports, per backend, whether the model is currently loaded.
+	// llama-swap lists every configured model but only loads one on demand, so
+	// slot polling must skip the unloaded ones (the poll itself would force a
+	// load and evict the active model).
+	LoadedOn map[string]bool
 	// AliasOf is the canonical model a synthetic prefix alias resolves to
 	// (lowest n_ctx, then name). Clients apply its metadata to the alias.
 	AliasOf string
@@ -688,8 +693,9 @@ func (bm *BackendManager) DiscoverModels() error {
 
 func (bm *BackendManager) discoverModelsCtx(ctx context.Context) error {
 	type beCtx struct {
-		be  string
-		ctx int
+		be     string
+		ctx    int
+		loaded bool
 	}
 	allDiscovered := map[string][]beCtx{}
 	firstSeen := []string{}
@@ -735,7 +741,7 @@ func (bm *BackendManager) discoverModelsCtx(ctx context.Context) error {
 			if _, exists := allDiscovered[m.Name]; !exists {
 				firstSeen = append(firstSeen, m.Name)
 			}
-			allDiscovered[m.Name] = append(allDiscovered[m.Name], beCtx{backendKey, m.NCtx})
+			allDiscovered[m.Name] = append(allDiscovered[m.Name], beCtx{backendKey, m.NCtx, m.Loaded})
 		}
 	}
 
@@ -744,17 +750,19 @@ func (bm *BackendManager) discoverModelsCtx(ctx context.Context) error {
 		entries := allDiscovered[name]
 		backends := make([]string, len(entries))
 		backendNCTX := map[string]int{}
+		loadedOn := map[string]bool{}
 		minCtx := 0
 		for i, e := range entries {
 			backends[i] = e.be
 			backendNCTX[e.be] = e.ctx
+			loadedOn[e.be] = e.loaded
 			if i == 0 || e.ctx < minCtx {
 				minCtx = e.ctx
 			}
 		}
 		merged[name] = &DiscoveredModel{
 			Name: name, NCtx: minCtx, Backends: backends, BackendNCTX: backendNCTX,
-			TotalSlots: 0, LastDiscovered: NowFloat(),
+			LoadedOn: loadedOn, TotalSlots: 0, LastDiscovered: NowFloat(),
 		}
 	}
 
@@ -897,10 +905,18 @@ func (bm *BackendManager) ServesModel(canonicalName, backendKey string) bool {
 // RefreshSlotCounts queries slot counts for every discovered model+backend
 // pair. Returns {backend_key: {model_name: n_slots}}.
 func (bm *BackendManager) RefreshSlotCounts() (map[string]map[string]int, error) {
-	return bm.refreshSlotCountsCtx(context.Background())
+	return bm.refreshSlotCountsCtx(context.Background(), nil)
 }
 
-func (bm *BackendManager) refreshSlotCountsCtx(ctx context.Context) (map[string]map[string]int, error) {
+// RefreshSlotCountsFor refreshes slot counts for exactly these canonical model
+// names. Callers in llama-swap mode MUST pass the model(s) they are about to
+// serve: /upstream/{model}/slots is what makes llama-swap load a model, so
+// polling a cold model would evict the active one.
+func (bm *BackendManager) RefreshSlotCountsFor(models []string) (map[string]map[string]int, error) {
+	return bm.refreshSlotCountsCtx(context.Background(), models)
+}
+
+func (bm *BackendManager) refreshSlotCountsCtx(ctx context.Context, onlyModels []string) (map[string]map[string]int, error) {
 	backendKeys := bm.Keys()
 	bm.Mu.RLock()
 	nModels := len(bm.DiscoveredModels)
@@ -908,9 +924,47 @@ func (bm *BackendManager) refreshSlotCountsCtx(ctx context.Context) (map[string]
 	for _, name := range bm.ModelOrder {
 		modelNames = append(modelNames, name)
 	}
+	var loadedOn map[string]map[string]bool
+	if BackendMode == "llama-swap" {
+		loadedOn = make(map[string]map[string]bool, nModels)
+		for name, info := range bm.DiscoveredModels {
+			loadedOn[name] = info.LoadedOn
+		}
+	}
 	bm.Mu.RUnlock()
 
-	logInfo("backend_manager", "Refreshing slot counts: %d known models, %d backends", nModels, len(backendKeys))
+	if onlyModels != nil {
+		wanted := make(map[string]bool, len(onlyModels))
+		for _, name := range onlyModels {
+			wanted[name] = true
+		}
+		filtered := modelNames[:0]
+		for _, name := range modelNames {
+			if wanted[name] {
+				filtered = append(filtered, name)
+			}
+		}
+		modelNames = filtered
+		logInfo("backend_manager", "Refreshing slot counts for %d/%d models, %d backends (filtered: %v)",
+			len(modelNames), nModels, len(backendKeys), onlyModels)
+	} else if loadedOn != nil {
+		// No explicit scope: poll only the models llama-swap already has loaded.
+		// Everything else would be force-loaded by the poll itself.
+		filtered := modelNames[:0]
+		for _, name := range modelNames {
+			for _, loaded := range loadedOn[name] {
+				if loaded {
+					filtered = append(filtered, name)
+					break
+				}
+			}
+		}
+		modelNames = filtered
+		logInfo("backend_manager", "Refreshing slot counts for %d/%d warm models, %d backends (llama-swap: unloaded models are not polled)",
+			len(modelNames), nModels, len(backendKeys))
+	} else {
+		logInfo("backend_manager", "Refreshing slot counts: %d known models, %d backends", nModels, len(backendKeys))
+	}
 	if len(backendKeys) == 0 {
 		logError("backend_manager", "No backends configured — cannot refresh slot counts")
 		return nil, errors.New("No backends configured")
@@ -949,6 +1003,9 @@ func (bm *BackendManager) refreshSlotCountsCtx(ctx context.Context) (map[string]
 				bm.RefreshState[BackendModelKey{canonicalName, backendKey}] = RefreshEntry{NowFloat(), true, 1}
 				bm.Mu.Unlock()
 				refreshedAny = true
+				continue
+			}
+			if onlyModels == nil && loadedOn != nil && !loadedOn[canonicalName][backendKey] {
 				continue
 			}
 			client := bm.GetClient(backendKey)
@@ -1178,7 +1235,7 @@ func (bm *BackendManager) livenessLoop(ctx context.Context) {
 			}()
 			go func() {
 				defer wg.Done()
-				_, slotsErr = bm.refreshSlotCountsCtx(dctx)
+				_, slotsErr = bm.refreshSlotCountsCtx(dctx, nil)
 			}()
 			done := make(chan struct{})
 			go func() { wg.Wait(); close(done) }()

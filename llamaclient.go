@@ -177,12 +177,25 @@ func withSlotID(body map[string]any, slotID int) (map[string]any, url.Values) {
 	return b2, url.Values{"slot_id": {s}, "id_slot": {s}}
 }
 
+// upstreamPath routes a backend path through llama-swap's per-model upstream
+// proxy when in llama-swap mode. llama-swap serves /apply-template and
+// /tokenize only under /upstream/{model}/... — at the root it returns 404 —
+// and the model in the path is also what makes it load that model on demand.
+func (c *LlamaClient) upstreamPath(modelName, tail string) string {
+	if BackendMode == "llama-swap" && modelName != "" {
+		return "/upstream/" + url.PathEscape(modelName) + "/" + strings.TrimPrefix(tail, "/")
+	}
+	return tail
+}
+
 // ApplyChatTemplate POSTs /apply-template and returns the templated prompt.
-func (c *LlamaClient) ApplyChatTemplate(ctx context.Context, messages []map[string]any) (string, error) {
+// modelName pins the request to a model in llama-swap mode ("" keeps the
+// backend's default model).
+func (c *LlamaClient) ApplyChatTemplate(ctx context.Context, messages []map[string]any, modelName string) (string, error) {
 	c.maybeRecreate()
 	ctx2, cancel := context.WithTimeout(ctx, seconds(RequestTimeout))
 	defer cancel()
-	resp, err := c.doRequest(ctx2, "POST", "/apply-template", nil, map[string]any{"messages": messages})
+	resp, err := c.doRequest(ctx2, "POST", c.upstreamPath(modelName, "/apply-template"), nil, map[string]any{"messages": messages})
 	if err != nil {
 		return "", err
 	}
@@ -201,12 +214,13 @@ func (c *LlamaClient) ApplyChatTemplate(ctx context.Context, messages []map[stri
 	return "", nil
 }
 
-// Tokenize POSTs /tokenize and returns the token IDs.
-func (c *LlamaClient) Tokenize(ctx context.Context, text string, addSpecial bool) ([]int, error) {
+// Tokenize POSTs /tokenize and returns the token IDs. modelName pins the
+// request to a model in llama-swap mode ("" keeps the backend's default model).
+func (c *LlamaClient) Tokenize(ctx context.Context, text string, addSpecial bool, modelName string) ([]int, error) {
 	c.maybeRecreate()
 	ctx2, cancel := context.WithTimeout(ctx, seconds(RequestTimeout))
 	defer cancel()
-	resp, err := c.doRequest(ctx2, "POST", "/tokenize", nil, map[string]any{"content": text, "add_special": addSpecial})
+	resp, err := c.doRequest(ctx2, "POST", c.upstreamPath(modelName, "/tokenize"), nil, map[string]any{"content": text, "add_special": addSpecial})
 	if err != nil {
 		return nil, err
 	}
@@ -409,7 +423,10 @@ func (c *LlamaClient) GetSlotsInfo(ctx context.Context, modelName string) ([]map
 	c.maybeRecreate()
 	ctx2, cancel := context.WithTimeout(ctx, seconds(RequestTimeout))
 	defer cancel()
-	resp, err := c.doRequest(ctx2, "GET", "/slots", nil, nil)
+	// llama-swap serves /slots only under /upstream/{model}/slots, and calling
+	// it is also what makes llama-swap load that model — so only ask for a model
+	// the caller actually wants served (see BackendManager.RefreshSlotCountsFor).
+	resp, err := c.doRequest(ctx2, "GET", c.upstreamPath(modelName, "/slots"), nil, nil)
 	if err != nil {
 		logWarn("llama_client", "Failed to get slots info from %s: %s", c.baseURL, err)
 		return nil, nil
@@ -554,6 +571,10 @@ func (c *LlamaClient) getSlotsViaRouterModels(ctx context.Context, modelName str
 type DiscoveredModelInfo struct {
 	Name string
 	NCtx int
+	// Loaded reports whether the backend currently has the model loaded. The
+	// llama-swap listing carries it as status.value; listings that report no
+	// status are treated as loaded (there is nothing to load on demand).
+	Loaded bool
 }
 
 // DiscoverModels returns the models served by this backend as (name, n_ctx)
@@ -563,6 +584,14 @@ func (c *LlamaClient) DiscoverModels(ctx context.Context) ([]DiscoveredModelInfo
 	c.maybeRecreate()
 	ctx2, cancel := context.WithTimeout(ctx, seconds(RequestTimeout))
 	defer cancel()
+
+	// llama-swap mode: the OpenAI /v1/models endpoint lists every configured
+	// model regardless of load state, with the served per-request context under
+	// meta.llamaswap.n_ctx. Return ALL of them — the proxy resolves a requested
+	// model by name, so it must know models that are currently unloaded.
+	if BackendMode == "llama-swap" {
+		return c.discoverLlamaSwapModels(ctx2)
+	}
 
 	// Router mode: GET /models
 	resp, err := c.doRequest(ctx2, "GET", "/models", nil, nil)
@@ -661,6 +690,71 @@ func (c *LlamaClient) DiscoverModels(ctx context.Context) ([]DiscoveredModelInfo
 
 	logWarn("llama_client", "discover_models returned empty on %s (both router and non-router failed)", c.baseURL)
 	return nil, nil
+}
+
+// discoverLlamaSwapModels lists llama-swap's OpenAI /v1/models. Every configured
+// model is returned (llama-swap reports no per-model load state here), and the
+// context window comes from meta.llamaswap.n_ctx, falling back to a top-level
+// n_ctx / context_window / max_model_len from OpenAI-style listings.
+func (c *LlamaClient) discoverLlamaSwapModels(ctx context.Context) ([]DiscoveredModelInfo, error) {
+	resp, err := c.doRequest(ctx, "GET", "/v1/models", nil, nil)
+	if err != nil {
+		logWarn("llama_client", "llama-swap /v1/models discovery failed on %s: %s", c.baseURL, err)
+		return nil, nil
+	}
+	defer resp.Body.Close()
+
+	var data map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+		return nil, err
+	}
+	rows, _ := data["data"].([]any)
+	models := make([]DiscoveredModelInfo, 0, len(rows))
+	for _, item := range rows {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		name, _ := entry["id"].(string)
+		if name == "" {
+			continue
+		}
+		nCtx := DefaultNCtx
+		if meta, ok := entry["meta"].(map[string]any); ok {
+			// llama-swap nests model metadata under meta.llamaswap.<key>.
+			if nested, ok := meta["llamaswap"].(map[string]any); ok {
+				if v, ok := argInt(nested["n_ctx"]); ok {
+					nCtx = v
+				}
+			}
+			if nCtx == DefaultNCtx {
+				if v, ok := argInt(meta["n_ctx"]); ok {
+					nCtx = v
+				}
+			}
+		}
+		if nCtx == DefaultNCtx {
+			// OpenAI-style listings report the window at the top level.
+			if v, ok := argInt(entry["n_ctx"]); ok {
+				nCtx = v
+			} else if v, ok := argInt(entry["context_window"]); ok {
+				nCtx = v
+			} else if v, ok := argInt(entry["max_model_len"]); ok {
+				nCtx = v
+			}
+		}
+		loaded := true
+		if status, ok := entry["status"].(map[string]any); ok {
+			if v, ok := status["value"].(string); ok {
+				loaded = v == "loaded"
+			}
+		}
+		models = append(models, DiscoveredModelInfo{Name: name, NCtx: nCtx, Loaded: loaded})
+	}
+	if len(models) == 0 {
+		logWarn("llama_client", "llama-swap /v1/models returned no models on %s", c.baseURL)
+	}
+	return models, nil
 }
 
 // HealthCheck does GET /health with a 2s timeout. Any HTTP response (even 5xx)

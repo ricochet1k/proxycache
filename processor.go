@@ -39,7 +39,7 @@ func acquireSlotOnBackend(d *RequestDispatcher, req *ProcRequest, beSm *BackendS
 		if pool == nil || len(pool) == 0 {
 			// Model not loaded here: refresh the registry once. If this
 			// backend no longer serves the model, let the matcher re-route.
-			slotManager.RefreshSlotCounts()
+			slotManager.RefreshSlotCountsFor([]string{modelName})
 			if err := req.ctx.Err(); err != nil {
 				d.discard(req, "client_disconnected")
 				return -1, nil, false
