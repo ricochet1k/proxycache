@@ -510,6 +510,35 @@ func TestDiscoverModelsIncludesLCPSynthetics(t *testing.T) {
 	}
 }
 
+func TestDiscoverModelsAliasOfLowestCtx(t *testing.T) {
+	// Two siblings on one backend: the alias must point at the one with the
+	// lowest n_ctx, regardless of name order or discovery order.
+	payload := map[string]any{"data": []any{
+		map[string]any{"id": "inkling-2-mini-524k", "status": map[string]any{"value": "loaded", "args": []any{"llama-server", "-ctx", "524288"}}},
+		map[string]any{"id": "inkling-2-mini", "status": map[string]any{"value": "loaded", "args": []any{"llama-server", "-ctx", "262144"}}},
+	}}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxycache.WriteJSON(w, 200, payload)
+	}))
+	defer srv.Close()
+	bm := newTestBM(t, []map[string]any{{"url": srv.URL, "cache_dir": t.TempDir()}})
+	key := backendKeyFromURL(srv.URL)
+	bm.BackendState[key] = true
+	if err := bm.DiscoverModels(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	got := bm.GetDiscoveredModels("inkling")
+	if len(got) != 1 || !got[0].Synthetic {
+		t.Fatalf("got %d matches for 'inkling', want the synthetic alias", len(got))
+	}
+	if got[0].AliasOf != "inkling-2-mini" {
+		t.Errorf("alias_of = %q, want inkling-2-mini (lowest ctx)", got[0].AliasOf)
+	}
+	if n := bm.GetDiscoveredModels("inkling-2-mini-524k")[0]; n.AliasOf != "" {
+		t.Errorf("concrete model %q carries alias_of %q, want none", n.Name, n.AliasOf)
+	}
+}
+
 func TestBackendCacheDeleteViaLocal(t *testing.T) {
 	dir := t.TempDir()
 	for _, name := range []string{"test_key", "test_key.ckpt", "test_key.ckpt.0"} {

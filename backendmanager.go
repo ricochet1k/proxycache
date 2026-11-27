@@ -31,6 +31,9 @@ type DiscoveredModel struct {
 	TotalSlots     int
 	LastDiscovered float64
 	Synthetic      bool
+	// AliasOf is the canonical model a synthetic prefix alias resolves to
+	// (lowest n_ctx, then name). Clients apply its metadata to the alias.
+	AliasOf string
 }
 
 // BackendInfo holds the clients and cache config for one backend.
@@ -317,6 +320,7 @@ func (bm *BackendManager) SnapshotModels() []DiscoveredModel {
 			TotalSlots:     info.TotalSlots,
 			LastDiscovered: info.LastDiscovered,
 			Synthetic:      info.Synthetic,
+			AliasOf:        info.AliasOf,
 		})
 	}
 	return out
@@ -788,9 +792,19 @@ func (bm *BackendManager) discoverModelsCtx(ctx context.Context) error {
 					lcpNCtx = merged[m].NCtx
 				}
 			}
+			// Deterministic target so clients can copy the canonical model's
+			// metadata (capabilities, context) onto the alias: lowest n_ctx,
+			// ties broken by name.
+			aliasOf := ""
+			for _, m := range matching {
+				if aliasOf == "" || merged[m].NCtx < merged[aliasOf].NCtx ||
+					(merged[m].NCtx == merged[aliasOf].NCtx && m < aliasOf) {
+					aliasOf = m
+				}
+			}
 			merged[lcpName] = &DiscoveredModel{
 				Name: lcpName, NCtx: lcpNCtx, Backends: lcpBackends, BackendNCTX: lcpBackendNCTX,
-				TotalSlots: 0, LastDiscovered: NowFloat(), Synthetic: true,
+				TotalSlots: 0, LastDiscovered: NowFloat(), Synthetic: true, AliasOf: aliasOf,
 			}
 			syntheticAdded = append(syntheticAdded, lcpName)
 			logInfo("backend_manager", "Synthetic LCP model '%s' matches %d models on backends %s",

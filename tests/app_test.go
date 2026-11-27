@@ -365,6 +365,39 @@ func TestModelsEndpointOpenAIFormat(t *testing.T) {
 	}
 }
 
+func TestModelsEndpointEmitsAliasOf(t *testing.T) {
+	withTempMetaDir(t)
+	m := newMockLlama(t, "inkling-2-mini", 262144, seq(10), 1)
+	withTestBackend(t, []map[string]any{{"url": m.srv.URL, "cache_dir": t.TempDir()}})
+	markBackendsUp(proxycache.GetBackendManager())
+	alias := dm("inkling", 262144, "be-1")
+	alias.Synthetic = true
+	alias.AliasOf = "inkling-2-mini"
+	injectModels(proxycache.GetBackendManager(), dm("inkling-2-mini", 262144, "be-1"), alias)
+
+	w := doGet(t, proxycache.ModelsHandler, "/v1/models")
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
+	var parsed struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	byID := map[string]map[string]any{}
+	for _, entry := range parsed.Data {
+		id, _ := entry["id"].(string)
+		byID[id] = entry
+	}
+	if got := byID["inkling"]["alias_of"]; got != "inkling-2-mini" {
+		t.Errorf("alias entry alias_of = %v, want inkling-2-mini", got)
+	}
+	if _, ok := byID["inkling-2-mini"]["alias_of"]; ok {
+		t.Error("concrete model entry must not carry alias_of")
+	}
+}
+
 func TestDashboardEndpoint(t *testing.T) {
 	old := proxycache.DashboardEnabled
 	proxycache.DashboardEnabled = true

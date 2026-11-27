@@ -270,12 +270,18 @@ func ModelsHandler(w http.ResponseWriter, r *http.Request) {
 		if m.Synthetic {
 			ownedBy = "synthetic"
 		}
-		data = append(data, map[string]any{
+		entry := map[string]any{
 			"id":       m.Name,
 			"object":   "model",
 			"owned_by": ownedBy,
 			"n_ctx":    n,
-		})
+		}
+		if m.AliasOf != "" {
+			// Lets discovery clients apply the canonical model's metadata
+			// (capabilities, context) to the alias instead of defaults.
+			entry["alias_of"] = m.AliasOf
+		}
+		data = append(data, entry)
 	}
 	data = append(data, map[string]any{
 		"id":       "any",
