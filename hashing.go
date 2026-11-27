@@ -64,13 +64,15 @@ func PrefixKeySha256(text string) string {
 	return hex.EncodeToString(h[:])
 }
 
-// MetaKey = sha256(canonical_name + '\n' + ','.join(token_ids)).
+// MetaKey = sha256(cache_namespace + '\n' + ','.join(token_ids)).
+// The namespace is the model's cache_group when it has one (so siblings that
+// run the same weights share cache keys), otherwise the model name itself.
 func MetaKey(canonicalName string, tokenIDs []int) string {
 	parts := make([]string, len(tokenIDs))
 	for i, t := range tokenIDs {
 		parts[i] = strconv.Itoa(t)
 	}
-	return PrefixKeySha256(canonicalName + "\n" + strings.Join(parts, ","))
+	return PrefixKeySha256(CacheNamespace(canonicalName) + "\n" + strings.Join(parts, ","))
 }
 
 // MessageBlocks derives approximate block hashes directly from the raw request

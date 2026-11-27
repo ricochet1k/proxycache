@@ -282,27 +282,27 @@ func TestFindBestRestoreCandidate(t *testing.T) {
 	proxycache.GetKVMeta().WriteMeta("other-backend", 100, req, 100, "m1", "be2", "", 0)
 	proxycache.GetKVMeta().WriteMeta("wrong-wpb", 100, req, 200, "m1", "be1", "", 0)
 
-	k, ratio, ok := proxycache.GetKVMeta().FindBestRestoreCandidate(req, 100, 0.2, "m1", "be1")
+	k, ratio, ok := proxycache.GetKVMeta().FindBestRestoreCandidate(req, 100, 0.2, "m1", "be1", 0)
 	if !ok || k != "best" || ratio != 1.0 {
 		t.Errorf("best = (%q, %v, %v), want (best, 1.0, true)", k, ratio, ok)
 	}
 	if err := os.Remove(filepath.Join(dir, "be1", "best"+proxycache.MetaSuffix)); err != nil {
 		t.Fatal(err)
 	}
-	k, ratio, ok = proxycache.GetKVMeta().FindBestRestoreCandidate(req, 100, 0.2, "m1", "be1")
+	k, ratio, ok = proxycache.GetKVMeta().FindBestRestoreCandidate(req, 100, 0.2, "m1", "be1", 0)
 	if !ok || k != "penalized" || ratio != 1.0 {
 		t.Errorf("penalized = (%q, %v, %v), want (penalized, 1.0, true)", k, ratio, ok)
 	}
 	for i := 0; i < 10; i++ {
 		proxycache.GetKVMeta().IncrementRecomputePenalty("penalized", "be1")
 	}
-	if _, _, ok = proxycache.GetKVMeta().FindBestRestoreCandidate(req, 100, 0.2, "m1", "be1"); ok {
+	if _, _, ok = proxycache.GetKVMeta().FindBestRestoreCandidate(req, 100, 0.2, "m1", "be1", 0); ok {
 		t.Error("penalty >= 10 zeroes the score and disqualifies the candidate")
 	}
 	if err := os.Remove(filepath.Join(dir, "be1", "penalized"+proxycache.MetaSuffix)); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, ok = proxycache.GetKVMeta().FindBestRestoreCandidate(req, 100, 0.2, "m1", "be1"); ok {
+	if _, _, ok = proxycache.GetKVMeta().FindBestRestoreCandidate(req, 100, 0.2, "m1", "be1", 0); ok {
 		t.Error("no eligible metas should return false")
 	}
 }
@@ -418,7 +418,7 @@ func TestFindBestCandidates(t *testing.T) {
 	// A different conversation (0.25) — must not match conv-A.
 	proxycache.GetKVMeta().WriteMeta("conv-b", 100, []string{"blk1", "x", "x", "x"}, 100, "m", "be1", "conv-B", 0)
 
-	mc := proxycache.GetKVMeta().FindBestCandidates(req, 100, 0.4, "m", "be1", "conv-A")
+	mc := proxycache.GetKVMeta().FindBestCandidates(req, 100, 0.4, "m", "be1", "conv-A", 0)
 	if !mc.BestFound || mc.BestKey != "plain" || mc.BestRatio != 0.75 {
 		t.Errorf("best = (%q, %v, %v), want (plain, 0.75, true)", mc.BestKey, mc.BestRatio, mc.BestFound)
 	}
@@ -427,7 +427,7 @@ func TestFindBestCandidates(t *testing.T) {
 	}
 
 	// No conversation supplied: no conv candidate, best unchanged.
-	mc = proxycache.GetKVMeta().FindBestCandidates(req, 100, 0.4, "m", "be1", "")
+	mc = proxycache.GetKVMeta().FindBestCandidates(req, 100, 0.4, "m", "be1", "", 0)
 	if mc.ConvFound {
 		t.Error("ConvFound without conversation_id should be false")
 	}
@@ -436,7 +436,7 @@ func TestFindBestCandidates(t *testing.T) {
 	}
 
 	// A conversation with no tagged entry: ConvFound false.
-	mc = proxycache.GetKVMeta().FindBestCandidates(req, 100, 0.4, "m", "be1", "conv-none")
+	mc = proxycache.GetKVMeta().FindBestCandidates(req, 100, 0.4, "m", "be1", "conv-none", 0)
 	if mc.ConvFound {
 		t.Error("ConvFound for unknown conversation should be false")
 	}

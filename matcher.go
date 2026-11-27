@@ -614,7 +614,8 @@ func (d *RequestDispatcher) rescanMigratedTarget(req *ProcRequest, target string
 		dec.backendTokenIDs[target] = tokenIDs
 		dec.backendBlocks[target] = blocks
 	}
-	key, ratio, found := kvMeta.FindBestRestoreCandidate(blocks, WordsPerBlock, LCPTh, modelName, target)
+	key, ratio, found := kvMeta.FindBestRestoreCandidate(blocks, WordsPerBlock, LCPTh, modelName, target,
+		backendManager.GetBackendNCtx(modelName, target))
 	if !found {
 		return
 	}
@@ -686,6 +687,54 @@ func routingLogExtra(decision *RouteDecision) string {
 
 // --- Matching (scan + selection) ---
 
+// sizingBackend picks the backend that sizes a prompt for opt: the first live
+// cache-enabled one (exact tokenization), else the first live one (approximate
+// sizing from the raw messages), else "" when nothing is live.
+func sizingBackend(opt *DiscoveredModel) (beID string, approximate bool) {
+	for _, id := range opt.Backends {
+		if backendManager.GetBackendState(id) && backendManager.CacheEnabled(id) {
+			return id, false
+		}
+	}
+	for _, id := range opt.Backends {
+		if backendManager.GetBackendState(id) {
+			return id, true
+		}
+	}
+	return "", false
+}
+
+// approximatePromptTokens estimates a prompt's token count from the raw
+// messages, for models that live only on backends with no /apply-template or
+// /tokenize endpoint.
+func approximatePromptTokens(messages []map[string]any) int {
+	return len(MessageBlocks(messages, WordsPerBlock)) * WordsPerBlock
+}
+
+// sizeOnTarget re-renders and re-tokenizes the request's prompt for a reroute
+// target, returning the target's own token count. Cache-less targets fall back
+// to the raw-message estimate, exactly like the initial sizing scan. A returned
+// error means "serve the requested model".
+func (d *RequestDispatcher) sizeOnTarget(req *ProcRequest, opt *DiscoveredModel, ctx context.Context) (tokenIDs []int, tokens int, err error) {
+	beID, approximate := sizingBackend(opt)
+	if beID == "" {
+		return nil, 0, errors.New("no live backend for target model")
+	}
+	if approximate {
+		return nil, approximatePromptTokens(req.messages), nil
+	}
+	client := backendManager.GetClient(beID)
+	templated, err := client.ApplyChatTemplate(ctx, req.messages)
+	if err != nil {
+		return nil, 0, err
+	}
+	tokenIDs, err = client.Tokenize(ctx, templated, true)
+	if err != nil {
+		return nil, 0, err
+	}
+	return tokenIDs, len(tokenIDs), nil
+}
+
 // match scans the request (model resolution, per-backend tokenize, disk and
 // pending-slot cache scan) and selects a target backend. On early failures it
 // writes the error response itself and returns ok=false.
@@ -713,23 +762,7 @@ func (d *RequestDispatcher) match(req *ProcRequest) (*RouteDecision, bool) {
 	// option (exact tokenization). When no such backend is live, size
 	// approximately from the raw messages — cache-less backends (e.g. ninfer)
 	// expose no /apply-template or /tokenize endpoint to call.
-	firstBeID := ""
-	for _, beID := range firstOpt.Backends {
-		if bm.GetBackendState(beID) && bm.CacheEnabled(beID) {
-			firstBeID = beID
-			break
-		}
-	}
-	approximateSizing := false
-	if firstBeID == "" {
-		for _, beID := range firstOpt.Backends {
-			if bm.GetBackendState(beID) {
-				firstBeID = beID
-				approximateSizing = true
-				break
-			}
-		}
-	}
+	firstBeID, approximateSizing := sizingBackend(firstOpt)
 	if firstBeID == "" {
 		d.failEarly(req, http.StatusServiceUnavailable, "backend unreachable")
 		return nil, false
@@ -738,7 +771,7 @@ func (d *RequestDispatcher) match(req *ProcRequest) (*RouteDecision, bool) {
 	var promptTokens int
 	var firstTokenIDs []int
 	if approximateSizing {
-		promptTokens = len(MessageBlocks(req.messages, WordsPerBlock)) * WordsPerBlock
+		promptTokens = approximatePromptTokens(req.messages)
 		logInfo("matcher", "Approximate prompt sizing: ~%d tokens for model '%s' (no live cache-enabled backend)", promptTokens, req.clientModel)
 	} else {
 		firstClient := bm.GetClient(firstBeID)
@@ -753,6 +786,35 @@ func (d *RequestDispatcher) match(req *ProcRequest) (*RouteDecision, bool) {
 			return nil, false
 		}
 		promptTokens = len(firstTokenIDs)
+	}
+
+	// Size-based reroute (ROUTE_RULES): a prompt that no longer fits this
+	// model's context is served by a larger-context sibling of the same weights
+	// instead of being rejected. Decided here, after the backend's own token
+	// count is known and before the cache scan, so the scan, the restore keys
+	// and the save key all follow the model that actually serves. Any failure
+	// (target not discovered, template/tokenize error) serves the requested
+	// model — a reroute must never turn a workable request into an error.
+	prevNCtx := firstOpt.NCtx
+	if target := PickTarget(req.clientModel, firstOpt.Name, promptTokens,
+		maxTokensFromRequest(req.requestJSON), firstOpt.NCtx, RouteRules, RouteReserveTokens); target != "" {
+		targetOptions := bm.GetDiscoveredModels(target)
+		if len(targetOptions) == 0 {
+			_ = bm.DiscoverModels()
+			targetOptions = bm.GetDiscoveredModels(target)
+		}
+		if len(targetOptions) == 0 {
+			logWarn("matcher", "Reroute '%s' -> '%s' skipped: target model not discovered", firstOpt.Name, target)
+		} else if tokenIDs, tokens, err := d.sizeOnTarget(req, targetOptions[0], scanCtx); err != nil {
+			logWarn("matcher", "Reroute '%s' -> '%s' failed (%v); serving the requested model", firstOpt.Name, target, err)
+		} else {
+			logInfo("matcher", "Rerouted '%s' -> '%s' (request %s): %d prompt tokens no longer fit %d ctx",
+				req.clientModel, targetOptions[0].Name, req.requestID, tokens, prevNCtx)
+			options = targetOptions
+			firstOpt = targetOptions[0]
+			firstTokenIDs = tokenIDs
+			promptTokens = tokens
+		}
 	}
 
 	minCtx := options[0].NCtx
@@ -845,7 +907,10 @@ func (d *RequestDispatcher) match(req *ProcRequest) (*RouteDecision, bool) {
 			}
 
 			if bm.CacheEnabled(beID) {
-				mc := kvMeta.FindBestCandidates(optBlocks, WordsPerBlock, LCPTh, opt.Name, beID, req.conversationID)
+				// The namespace (cache_group or model name) is what meta files are
+				// keyed by, and opt.NCtx bounds the entry size this model's context
+				// can restore.
+				mc := kvMeta.FindBestCandidates(optBlocks, WordsPerBlock, LCPTh, opt.Name, beID, req.conversationID, opt.NCtx)
 				if mc.BestFound {
 					diagEntry["cache_file_key"] = key16(mc.BestKey)
 					diagEntry["cache_file_ratio"] = round4(mc.BestRatio)

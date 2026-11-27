@@ -392,6 +392,9 @@ func (b *BackendSlotManager) SaveAfter(modelName string, slotID int, key string,
 	if !backendManager.CacheEnabled(b.BackendID) {
 		return false, 0
 	}
+	// Everything on disk is keyed by the cache namespace, not the concrete
+	// model: siblings configured into one cache_group share entries.
+	cacheNS := CacheNamespace(modelName)
 	SweepConversationEntries(modelName, conversationID, key)
 	client := backendManager.GetClient(b.BackendID)
 	ok, size, err := client.SaveSlot(context.Background(), slotID, key, modelName)
@@ -410,7 +413,7 @@ func (b *BackendSlotManager) SaveAfter(modelName string, slotID int, key string,
 
 	if ok && size > 0 {
 		b.RingMu.Lock()
-		kvMeta.WriteMeta(key, nTokens, blocks, WordsPerBlock, modelName, b.BackendID, conversationID, size)
+		kvMeta.WriteMeta(key, nTokens, blocks, WordsPerBlock, cacheNS, b.BackendID, conversationID, size)
 		replaced := false
 		for i := range b.CacheRing {
 			if b.CacheRing[i].Key == key {
@@ -545,6 +548,9 @@ func SweepConversationEntries(modelName, conversationID, keepKey string) {
 	if conversationID == "" {
 		return
 	}
+	// Entries are tagged with the cache namespace; siblings in one cache_group
+	// share a conversation's entries just as they share the prefix.
+	cacheNS := CacheNamespace(modelName)
 	for _, beID := range backendManager.Keys() {
 		if !backendManager.CacheEnabled(beID) {
 			continue
@@ -553,7 +559,7 @@ func SweepConversationEntries(modelName, conversationID, keepKey string) {
 			if metaString(meta, "conversation_id") != conversationID {
 				continue
 			}
-			if metaString(meta, "model_id") != modelName {
+			if metaString(meta, "model_id") != cacheNS {
 				continue
 			}
 			if int(MetaFloat(meta, "wpb")) != WordsPerBlock {
@@ -565,7 +571,7 @@ func SweepConversationEntries(modelName, conversationID, keepKey string) {
 			}
 			slotManager.Get(beID).RemoveEntry(key)
 			logInfo("slot_manager", "Superseded conversation cache %s (model '%s', conversation '%s') on backend '%s'",
-				truncateKey(key), modelName, conversationID, beID)
+				truncateKey(key), cacheNS, conversationID, beID)
 		}
 	}
 }

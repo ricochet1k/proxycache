@@ -157,8 +157,10 @@ func flushSkippedSave(beSm *BackendSlotManager, slotID int, blocks []string, can
 		if !ShouldSkipSaveHeuristic(entry.NTokens, nCtxFlush, nil, nil) {
 			// Re-evaluate against CURRENT disk coverage: flush only when the
 			// content is no longer covered well enough on disk, i.e. when
-			// ShouldSaveCache would now return true.
-			_, covRatio, covered := kvMeta.FindBestRestoreCandidate(entry.Blocks, WordsPerBlock, LCPTh, entry.Model, beID)
+			// ShouldSaveCache would now return true. The entry's own model
+			// namespace and this backend's context bound the scan, so an
+			// entry the backend could not restore never counts as coverage.
+			_, covRatio, covered := kvMeta.FindBestRestoreCandidate(entry.Blocks, WordsPerBlock, LCPTh, entry.Model, beID, nCtxFlush)
 			save = !covered || covRatio <= CacheSaveRatioThreshold
 		}
 	}

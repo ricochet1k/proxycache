@@ -172,13 +172,18 @@ type metaFile struct {
 }
 
 // WriteMeta writes/overwrites the meta file for a key.
+//
+// cacheNamespace is the model's KV cache namespace (see CacheNamespace() in
+// routing.go) — a cache_group when the model has one, otherwise the model
+// name. Callers that hold a canonical model name resolve it first; the P2P
+// transfer path copies the source entry's namespace verbatim.
 // conversationID is the request's top-level conversation_id, stored so that
 // later requests for the same conversation can match and supersede it; ""
 // omits the field.
-func (kv *KVMetaManager) WriteMeta(key string, nTokens int, blocks []string, wpb int, modelID, backendID, conversationID string, cacheSize int) {
+func (kv *KVMetaManager) WriteMeta(key string, nTokens int, blocks []string, wpb int, cacheNamespace, backendID, conversationID string, cacheSize int) {
 	meta := metaFile{
 		Key:              key,
-		ModelID:          modelID,
+		ModelID:          cacheNamespace,
 		Backend:          backendID,
 		ConversationID:   conversationID,
 		NTokens:          nTokens,
@@ -205,7 +210,7 @@ func (kv *KVMetaManager) WriteMeta(key string, nTokens int, blocks []string, wpb
 		logWarn("kv_meta", "Failed to write meta file %s: %s", path, err)
 	}
 	logInfo("kv_meta", "Saved cache for key %s (model_id: %s, backend: %s, %d blocks, %d bytes)",
-		truncateKey(key), modelID, backendID, len(blocks), cacheSize)
+		truncateKey(key), cacheNamespace, backendID, len(blocks), cacheSize)
 }
 
 // marshalMetaJSON mirrors json.dump(meta, indent=2, ensure_ascii=False):
@@ -305,9 +310,17 @@ func (kv *KVMetaManager) FindRestoreCandidate(key string, wpb int, th float64, r
 }
 
 // FindBestRestoreCandidate finds the best restore candidate among meta files
-// for the current model+backend only. Returns (key, ratio, ok).
-func (kv *KVMetaManager) FindBestRestoreCandidate(reqBlocks []string, wpb int, th float64, modelID, backendID string) (string, float64, bool) {
+// for the current model+backend only. modelName is resolved to its cache
+// namespace before matching, because meta model_id stores namespaces (a
+// cache_group, or the model name when it has none).
+//
+// maxTokens is the destination context: entries saved with more tokens than it
+// can hold are skipped, since llama.cpp refuses to restore those ("not enough
+// cells"). This matters when a short- and long-context sibling share a cache
+// namespace. 0 disables the check. Returns (key, ratio, ok).
+func (kv *KVMetaManager) FindBestRestoreCandidate(reqBlocks []string, wpb int, th float64, modelName, backendID string, maxTokens int) (string, float64, bool) {
 	metas := kv.ScanAllMeta(backendID)
+	modelID := CacheNamespace(modelName)
 	var bestKey string
 	bestRatio := 0.0
 	bestScore := 0.0
@@ -321,6 +334,9 @@ func (kv *KVMetaManager) FindBestRestoreCandidate(reqBlocks []string, wpb int, t
 			continue
 		}
 		if int(MetaFloat(meta, "wpb")) != wpb {
+			continue
+		}
+		if maxTokens > 0 && int(MetaFloat(meta, "n_tokens")) > maxTokens {
 			continue
 		}
 		candBlocks := metaStringSlice(meta, "blocks")
@@ -361,8 +377,12 @@ type MetaCandidates struct {
 
 // FindBestCandidates scans the backend's meta files once and returns both
 // the best overall restore candidate and the best entry for conversationID.
-func (kv *KVMetaManager) FindBestCandidates(reqBlocks []string, wpb int, th float64, modelID, backendID, conversationID string) MetaCandidates {
+// modelName is resolved to its cache namespace (see FindBestRestoreCandidate);
+// maxTokens is the destination context, and entries saved with more tokens are
+// skipped (0 disables the check).
+func (kv *KVMetaManager) FindBestCandidates(reqBlocks []string, wpb int, th float64, modelName, backendID, conversationID string, maxTokens int) MetaCandidates {
 	metas := kv.ScanAllMeta(backendID)
+	modelID := CacheNamespace(modelName)
 	out := MetaCandidates{}
 	var bestScore float64
 
@@ -374,6 +394,9 @@ func (kv *KVMetaManager) FindBestCandidates(reqBlocks []string, wpb int, th floa
 			continue
 		}
 		if int(MetaFloat(meta, "wpb")) != wpb {
+			continue
+		}
+		if maxTokens > 0 && int(MetaFloat(meta, "n_tokens")) > maxTokens {
 			continue
 		}
 		candBlocks := metaStringSlice(meta, "blocks")
