@@ -393,6 +393,29 @@ func TestKVStateAndInvalidate(t *testing.T) {
 	bsm.Invalidate(42)
 }
 
+func TestNoteModelInvalidatesPendingKV(t *testing.T) {
+	bsm := proxycache.NewBackendSlotManager("127.0.0.1-8000")
+	bsm.NoteModel("A")
+	bsm.SetKVState(0, blk("a", 3))
+	bsm.MarkSaveSkipped(0, &proxycache.SaveSkipEntry{Key: "k"})
+
+	// Same model again: the tracked KV still describes this backend's process.
+	bsm.NoteModel("A")
+	if len(bsm.GetKVStates()) != 1 || bsm.FlushSaveSkipped(0) == nil {
+		t.Fatal("tracked KV/skipped saves dropped although the model did not change")
+	}
+	bsm.MarkSaveSkipped(0, &proxycache.SaveSkipEntry{Key: "k"})
+
+	// llama-swap swapped the model behind the backend: the KV is gone.
+	bsm.NoteModel("B")
+	if got := bsm.GetKVStates(); len(got) != 0 {
+		t.Errorf("GetKVStates() after model change = %v, want cleared", got)
+	}
+	if got := bsm.FlushSaveSkipped(0); got != nil {
+		t.Errorf("FlushSaveSkipped after model change = %v, want nil", got)
+	}
+}
+
 func TestSaveSkippedMarkFlush(t *testing.T) {
 	bsm := proxycache.NewBackendSlotManager("127.0.0.1-8000")
 	if got := bsm.FlushSaveSkipped(0); got != nil {

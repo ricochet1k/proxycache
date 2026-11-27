@@ -62,6 +62,7 @@ type BackendSlotManager struct {
 	inUse            map[int]bool
 	lastUsed         map[int]float64
 	slotKVState      map[int][]string
+	kvStateModel     string         // model that produced slotKVState ("" until first NoteModel)
 	slotConversation map[int]string // slot -> conversation_id of the last request that established its KV state
 	slotSaveSkipped  map[int]*SaveSkipEntry
 	SlotAcquiredAt   map[int]float64
@@ -232,6 +233,31 @@ func (b *BackendSlotManager) GetKVState(slotID int) []string {
 	b.PoolMu.Lock()
 	defer b.PoolMu.Unlock()
 	return b.slotKVState[slotID]
+}
+
+// NoteModel invalidates the tracked pending slot KV when the backend is now
+// serving a different model.
+//
+// In llama-swap mode a backend serves one model at a time: when it swaps, both
+// the slot's KV cells and its prompt cache belong to the previous model, so
+// tracked blocks would make the next request skip a disk restore it actually
+// needs (a full prefill). Clearing them only costs pending-slot hits. The
+// matcher calls this before each backend's pending-slot scan and each worker
+// calls it again for the model it is about to serve before touching slot state.
+// The conversation tags are left alone: they are read alongside tracked KV
+// state, which no longer exists.
+func (b *BackendSlotManager) NoteModel(modelName string) {
+	b.PoolMu.Lock()
+	defer b.PoolMu.Unlock()
+	if b.kvStateModel != "" && b.kvStateModel != modelName {
+		if len(b.slotKVState) > 0 {
+			logInfo("slot_manager", "Invalidating pending slot KV state on backend '%s': model changed '%s' -> '%s'",
+				b.BackendID, b.kvStateModel, modelName)
+		}
+		b.slotKVState = map[int][]string{}
+		b.slotSaveSkipped = map[int]*SaveSkipEntry{}
+	}
+	b.kvStateModel = modelName
 }
 
 // SetKVState sets the tracked block hashes for a slot.

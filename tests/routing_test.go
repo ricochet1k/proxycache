@@ -464,3 +464,33 @@ func TestChatRerouteIgnoresCacheEntryTooLargeForTarget(t *testing.T) {
 		t.Errorf("long-context backend restore count = %d, want 0 (oversized entry offered)", len(long.restores))
 	}
 }
+
+func TestChatRerouteInvalidatesStalePendingSlotKV(t *testing.T) {
+	withTempMetaDir(t)
+	withRouteRules(t, routeRuleJSON)
+	tokens := seq(260000)
+	_, long, _, longKey := newReroutePair(t, tokens)
+
+	// llama-swap served the short-context model on this backend before the
+	// reroute, so the slot's tracked KV (and prompt cache) belongs to the other
+	// model. The matching prefix must not be mistaken for a warm slot.
+	blocks := proxycache.BlockHashesFromTokens(tokens, proxycache.WordsPerBlock)
+	proxycache.GetKVMeta().WriteMeta(proxycache.MetaKey(shortModel, tokens), len(tokens), blocks,
+		proxycache.WordsPerBlock, proxycache.CacheNamespace(shortModel), longKey, "", 4096)
+	beSm := proxycache.GetSlotManager().Get(longKey)
+	beSm.EnsurePool(longModel, 1)
+	beSm.NoteModel(shortModel)
+	beSm.SetKVState(0, blocks)
+	t.Cleanup(func() { beSm.NoteModel("") })
+
+	w := postChat(t, reroutedBody(32768))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (%s)", w.Code, w.Body.String())
+	}
+	if long.chatCount() != 1 {
+		t.Fatalf("long-context backend chat count = %d, want 1", long.chatCount())
+	}
+	if len(long.restores) != 1 {
+		t.Errorf("long-context backend restore count = %d, want 1 (stale pending KV hid the disk cache)", len(long.restores))
+	}
+}

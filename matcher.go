@@ -959,8 +959,12 @@ func (d *RequestDispatcher) match(req *ProcRequest) (*RouteDecision, bool) {
 			}
 
 			// Pending-slot scan runs for cache-less backends too, against their
-			// approximate message blocks.
+			// approximate message blocks. The tracked KV belongs to whichever
+			// model produced it: llama-swap swaps models behind one backend, so
+			// drop it first when this scan is for a different model (a reroute
+			// from the short- to the long-context sibling is exactly that case).
 			beSm := slotManager.Get(beID)
+			beSm.NoteModel(opt.Name)
 			slotConvs := beSm.GetSlotConversations()
 			pendingRatios := []map[string]any{}
 			for slotID, kvBlocks := range beSm.GetKVStates() {

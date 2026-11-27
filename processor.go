@@ -258,6 +258,13 @@ func processWorkerRequest(d *RequestDispatcher, beID string, req *ProcRequest, s
 	beSm := slotManager.Get(beID)
 	client := backendManager.GetClient(beID)
 
+	// The backend's tracked pending slot KV belongs to whichever model it is
+	// serving. Note this worker's model before reading or writing any slot
+	// state: the matcher's scan notes it too, but a later scan for another
+	// model can land between that scan and this dispatch, and the state this
+	// worker is about to store must not stay labelled with the other model.
+	beSm.NoteModel(modelName)
+
 	if dec.promptTokens >= backendManager.GetBackendNCtx(modelName, beID) {
 		if slotID >= 0 {
 			beSm.Release(slotID) // pump pre-acquired it; the check below never did
