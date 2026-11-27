@@ -36,6 +36,7 @@ class DiscoveredModel:
     total_slots: int
     last_discovered: float
     synthetic: bool = False
+    alias_of: str | None = None  # canonical model a synthetic LCP alias resolves to
 
 
 @dataclass
@@ -318,12 +319,16 @@ class BackendManager:
                 for m in matching:
                     lcp_backend_n_ctx.update(merged[m].backend_n_ctx)
                 lcp_n_ctx = min(merged[m].n_ctx for m in matching)
+                # Deterministic target so clients can copy the canonical
+                # model's metadata onto the alias (lowest ctx, then name).
+                alias_of = min(matching, key=lambda m: (merged[m].n_ctx, m))
                 merged[lcp_name] = DiscoveredModel(
                     name=lcp_name, n_ctx=lcp_n_ctx, backends=lcp_backends,
                     backend_n_ctx=lcp_backend_n_ctx,
                     total_slots=0,
                     last_discovered=time.time(),
                     synthetic=True,
+                    alias_of=alias_of,
                 )
                 log.info("Synthetic LCP model '%s' matches %d models on backends %s",
                          lcp_name, len(matching), lcp_backends)

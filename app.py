@@ -129,7 +129,12 @@ async def models():
     discovered = backend_manager._discovered_models
     models_list = []
     for name, info in discovered.items():
-        models_list.append({"id": name, "object": "model", "owned_by": "synthetic" if info.synthetic else "backend", "n_ctx": info.n_ctx})
+        entry = {"id": name, "object": "model", "owned_by": "synthetic" if info.synthetic else "backend", "n_ctx": info.n_ctx}
+        if info.alias_of:
+            # Lets discovery clients apply the canonical model's metadata
+            # (capabilities, context) to the alias instead of defaults.
+            entry["alias_of"] = info.alias_of
+        models_list.append(entry)
     min_ctx = min(m.n_ctx for m in discovered.values()) if discovered else DEFAULT_N_CTX
     models_list.append({"id": "any", "object": "model", "owned_by": "proxycache", "n_ctx": min_ctx})
     return {"data": models_list}
