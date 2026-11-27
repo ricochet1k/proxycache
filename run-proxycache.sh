@@ -39,6 +39,15 @@ export MODEL_ID="${MODEL_ID:-deepseek-v4-flash}"
 export SLOT_TIMEOUT="${SLOT_TIMEOUT:-300}"
 export REQUEST_TIMEOUT="${REQUEST_TIMEOUT:-6000}"
 
+# Parity with the Python service this replaces:
+# - LCP_TH 0.2 (the Go default is 0.4, which would change cache-hit selection).
+# - CACHE_SAVE_CTX_THRESHOLD 1.0: Python deliberately dropped the "skip saving
+#   when the prompt is a large fraction of n_ctx" rule. The Go default (0.7)
+#   would refuse to save exactly the long prompts that the shared Inkling cache
+#   namespace exists to reuse.
+export LCP_TH="${LCP_TH:-0.2}"
+export CACHE_SAVE_CTX_THRESHOLD="${CACHE_SAVE_CTX_THRESHOLD:-1.0}"
+
 # KV cache metadata. Point this at the directory the Python service used so its
 # existing entries (including the inkling cache_group ones) remain usable.
 export META_DIR="${META_DIR:-/home/matt/code/proxycache/kv_meta}"
