@@ -6,3 +6,5 @@ uv.lock
 cache-agent.exe
 proxycache.exe
 *.exe~
+proxycache-linux
+cache-agent-linux
